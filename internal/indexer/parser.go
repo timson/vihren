@@ -44,9 +44,19 @@ type ParsedProfile struct {
 }
 
 type StackFileInfo struct {
+	ProfilingMode string `json:"profiling_mode"`
+	SamplingEvent string `json:"sampling_event"`
+	SamplingMode  string `json:"sampling_mode"`
+
 	Metadata struct {
-		Hostname  string `json:"hostname"`
-		CloudInfo struct {
+		Hostname         string `json:"hostname"`
+		AgentVersion     string `json:"agent_version"`
+		ProfilingMode    string `json:"profiling_mode"`
+		OffcpuUnit       string `json:"offcpu_unit"`
+		OffcpuMinBlockUs int64  `json:"offcpu_min_block_us"`
+		OffcpuMaxBlockUs int64  `json:"offcpu_max_block_us"`
+		OffcpuState      string `json:"offcpu_state"`
+		CloudInfo        struct {
 			InstanceType string `json:"instance_type"`
 		} `json:"cloud_info"`
 		RunArguments struct {
@@ -60,7 +70,22 @@ type StackFileInfo struct {
 		MemoryAvg float64 `json:"mem_avg"`
 	} `json:"metrics"`
 
+	ExtMetrics map[string]float64 `json:"ext_metrics"`
+
 	ApplicationMetadataEnabled bool `json:"application_metadata_enabled"`
+}
+
+// EffectiveProfileType returns the normalized profile type ("cpu", "offcpu",
+// "allocation", etc.), defaulting to "cpu" when empty for backwards compatibility.
+func (s StackFileInfo) EffectiveProfileType() string {
+	mode := strings.TrimSpace(strings.ToLower(s.ProfilingMode))
+	if mode == "" {
+		mode = strings.TrimSpace(strings.ToLower(s.Metadata.ProfilingMode))
+	}
+	if mode == "" {
+		return "cpu"
+	}
+	return mode
 }
 
 type Parser struct {
@@ -135,6 +160,7 @@ func parseHeaderLine(line string) (info StackFileInfo, withAppMeta bool, err err
 	if err := json.Unmarshal([]byte(line[1:]), &info); err != nil {
 		return StackFileInfo{}, false, err
 	}
+	info.ProfilingMode = info.EffectiveProfileType()
 	return info, info.ApplicationMetadataEnabled, nil
 }
 

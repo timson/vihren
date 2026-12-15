@@ -26,18 +26,39 @@ type SamplePoint struct {
 
 type SampleCountByFunction struct {
 	Time       time.Time `json:"time"`
-	Percentage float64   `json:"cpu_percentage"`
+	Samples    int64     `json:"samples"`
+	Total      int64     `json:"total"`
+	Percentage float64   `json:"percentage"`
+}
+
+type ServiceOverview struct {
+	Service       string    `json:"service"`
+	ProfileTypes  []string  `json:"profile_types"`
+	Nodes         int       `json:"nodes"`
+	CPUSamples    int64     `json:"cpu_samples"`
+	OffCPUUs      int64     `json:"offcpu_us"`
+	AvgCpu        float64   `json:"avg_cpu"`
+	MaxCpu        float64   `json:"max_cpu"`
+	CurrentCpu    float64   `json:"current_cpu"`
+	AvgMemory     float64   `json:"avg_memory"`
+	MaxMemory     float64   `json:"max_memory"`
+	CurrentMemory float64   `json:"current_memory"`
+	MaxPsiCpu     float64   `json:"max_psi_cpu,omitempty"`
+	MaxPsiIo      float64   `json:"max_psi_io,omitempty"`
+	MaxPsiMemory  float64   `json:"max_psi_memory,omitempty"`
+	LastSeen      time.Time `json:"last_seen"`
 }
 
 type MetricsSummary struct {
-	AvgCpu           float64    `json:"avg_cpu"`
-	MaxCpu           float64    `json:"max_cpu"`
-	AvgMemory        float64    `json:"avg_memory"`
-	PercentileMemory float64    `json:"percentile_memory"`
-	MaxMemory        float64    `json:"max_memory"`
-	UniqHostnames    int        `json:"uniq_hostnames,omitempty"`
-	GroupedBy        *string    `json:"grouped_by,omitempty"`
-	Time             *time.Time `json:"time,omitempty"`
+	AvgCpu           float64            `json:"avg_cpu"`
+	MaxCpu           float64            `json:"max_cpu"`
+	AvgMemory        float64            `json:"avg_memory"`
+	PercentileMemory float64            `json:"percentile_memory"`
+	MaxMemory        float64            `json:"max_memory"`
+	ExtMetrics       map[string]float64 `json:"ext_metrics,omitempty"`
+	UniqHostnames    int                `json:"uniq_hostnames,omitempty"`
+	GroupedBy        *string            `json:"grouped_by,omitempty"`
+	Time             *time.Time         `json:"time,omitempty"`
 }
 
 type SummaryStats struct {

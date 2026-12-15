@@ -61,6 +61,8 @@ func (s *Server) GetFlamegraph(c *gin.Context) {
 	olapTime := float64(time.Since(start)) / float64(time.Second)
 	runtimes := flamegraph.CalcRuntimesDistribution(graph)
 
+	profileType := request.NormalizeProfileType(params.ProfileType)
+
 	switch params.Format {
 	case "flamegraph":
 		total, final := graph.BuildFlameGraph()
@@ -68,6 +70,8 @@ func (s *Server) GetFlamegraph(c *gin.Context) {
 			Name:        "root",
 			Value:       total,
 			Children:    final,
+			ProfileType: profileType,
+			Unit:        modelresponse.ProfileUnit(profileType),
 			OlapTime:    olapTime,
 			Percentiles: graph.GetPercentiles(),
 		}
@@ -112,7 +116,14 @@ func (s *Server) GetFlamegraph(c *gin.Context) {
 		}
 		scriptPath := filepath.Join(filepath.Dir(exePath), "scripts", "flamegraph.pl")
 
-		cmd := exec.CommandContext(c.Request.Context(), "perl", scriptPath, "--inverted", "--title", params.Service)
+		cmd := exec.CommandContext(
+			c.Request.Context(),
+			"perl",
+			scriptPath,
+			"--inverted",
+			"--title", params.Service,
+			"--countname", modelresponse.ProfileUnit(profileType),
+		)
 		cmd.Stdin = &collapsed
 		var svgOut, svgErr bytes.Buffer
 		cmd.Stdout = &svgOut
@@ -169,6 +180,20 @@ func (s *Server) QueryMeta(c *gin.Context) {
 		}
 		resp = &modelresponse.Response[[]modelresponse.SamplePoint]{Result: res}
 
+	case "profile_type":
+		res, qErr := s.DB.FetchProfileTypes(ctx, params, query)
+		if qErr != nil {
+			log.WithError(qErr).Warn("fetch profile types failed")
+		}
+		resp = &modelresponse.Response[[]string]{Result: res}
+
+	case "function_timeline":
+		res, qErr := s.DB.FetchFunctionTimeline(ctx, params, query)
+		if qErr != nil {
+			log.WithError(qErr).Warn("fetch function timeline failed")
+		}
+		resp = &modelresponse.Response[[]modelresponse.SampleCountByFunction]{Result: res}
+
 	default:
 		resp = &modelresponse.Response[[]string]{Result: []string{}}
 	}
@@ -188,6 +213,21 @@ func (s *Server) QueryServices(c *gin.Context) {
 		log.WithError(err).Warn("fetch services failed")
 	}
 	resp := modelresponse.Response[[]string]{Result: res}
+	resp.SetExecTime(c.GetTime("requestStartTime"))
+	c.JSON(http.StatusOK, resp)
+}
+
+func (s *Server) QueryServicesOverview(c *gin.Context) {
+	params, _, err := parseParams(request.ServicesQuery{}, nil, c)
+	if err != nil {
+		return
+	}
+
+	res, err := s.DB.FetchServicesOverview(c.Request.Context(), params)
+	if err != nil {
+		log.WithError(err).Warn("fetch services overview failed")
+	}
+	resp := modelresponse.Response[[]modelresponse.ServiceOverview]{Result: res}
 	resp.SetExecTime(c.GetTime("requestStartTime"))
 	c.JSON(http.StatusOK, resp)
 }

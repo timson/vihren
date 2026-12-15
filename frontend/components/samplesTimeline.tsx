@@ -1,8 +1,14 @@
-import { scaleBand, scaleLinear, timeFormat } from "d3";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useContainerWidth } from "../hooks/useContainerWidth";
+import {
+  formatProfileUnitLabel,
+  formatProfileValueDetailed
+} from "../lib/format";
+import { formatAxisTime, formatFullDateTime } from "../lib/time";
 import ChartTooltip from "./chartTooltip";
+import type { ProfileType } from "../types";
 
-type SampleBin = {
+export type SampleBin = {
   startTs: number;
   endTs: number;
   centerTs: number;
@@ -12,26 +18,33 @@ type SampleBin = {
 type SamplesTimelineProps = {
   bins: SampleBin[];
   loading: boolean;
+  expanded: boolean;
+  profileType?: ProfileType;
   onSelectRange: (start: Date, end: Date) => void;
   resetKey: number;
 };
 
-const plotHeight = 44;
-const axisHeight = 26;
-const minLabelPx = 64;
+const axisHeight = 24;
+const minLabelPx = 76;
 const chartPadding = 8;
-const barMaxWidth = 6;
+const barMaxWidth = 8;
 const barMinWidth = 2;
+
+const intFmt = new Intl.NumberFormat("en");
 
 function SamplesTimeline({
   bins,
   loading,
+  expanded,
+  profileType = "cpu",
   onSelectRange,
   resetKey
 }: SamplesTimelineProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const [width, setWidth] = useState(0);
+  const width = useContainerWidth(containerRef);
+  const plotHeight = expanded ? 120 : 52;
+
   const [selection, setSelection] = useState<{
     startIndex: number;
     endIndex: number;
@@ -46,113 +59,47 @@ function SamplesTimeline({
     setSelection(null);
   }, [resetKey]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    let raf = 0;
-    const observer = new ResizeObserver((entries) => {
-      if (raf) {
-        cancelAnimationFrame(raf);
-      }
-      raf = requestAnimationFrame(() => {
-        const nextWidth = entries[0]?.contentRect?.width ?? 0;
-        setWidth(nextWidth);
-      });
-    });
-    observer.observe(el);
-    return () => {
-      if (raf) {
-        cancelAnimationFrame(raf);
-      }
-      observer.disconnect();
-    };
-  }, []);
-
-  const innerWidth = useMemo(
-    () => Math.max(0, width - chartPadding * 2),
-    [width]
-  );
+  const innerWidth = Math.max(0, width - chartPadding * 2);
 
   const maxValue = useMemo(
     () => bins.reduce((max, bin) => (bin.value > max ? bin.value : max), 0),
     [bins]
   );
 
-  const indices = useMemo(() => bins.map((_, index) => index), [bins]);
-
-  const xScale = useMemo(() => {
-    return scaleBand<number>()
-      .domain(indices)
-      .range([0, innerWidth])
-      .paddingInner(0.2)
-      .paddingOuter(0);
-  }, [indices, innerWidth]);
-
-  const yScale = useMemo(() => {
-    return scaleLinear().domain([0, maxValue || 1]).range([plotHeight, 0]);
-  }, [maxValue]);
-
-  const tickIndices = useMemo(() => {
-    if (bins.length === 0 || innerWidth === 0) {
-      return [];
-    }
-    const binWidthPx = innerWidth / bins.length;
-    let labelStep = Math.max(1, Math.ceil(minLabelPx / binWidthPx));
-    const maxLabels = Math.max(1, Math.floor(innerWidth / minLabelPx));
-    if (bins.length / labelStep > maxLabels) {
-      labelStep = Math.max(1, Math.ceil(bins.length / maxLabels));
-    }
-    return indices.filter((index) => index % labelStep === 0);
-  }, [bins.length, innerWidth, indices]);
-
-  const formatTime = useMemo(() => timeFormat("%H:%M"), []);
-  const formatFull = useMemo(() => timeFormat("%b %d, %Y %H:%M"), []);
-
-  const barWidth = useMemo(() => {
-    if (bins.length === 0) {
-      return barMinWidth;
-    }
-    const band = xScale.bandwidth();
-    return Math.max(barMinWidth, Math.min(barMaxWidth, band * 0.7));
-  }, [bins.length, xScale]);
+  const spanMs = useMemo(() => {
+    if (bins.length < 2) return 0;
+    return bins[bins.length - 1].centerTs - bins[0].centerTs;
+  }, [bins]);
 
   const binWidth = bins.length > 0 ? innerWidth / bins.length : 0;
 
-  const getIndexFromClientX = (clientX: number) => {
-    if (!svgRef.current || bins.length === 0) {
-      return 0;
+  const barWidth = useMemo(() => {
+    if (bins.length === 0) return barMinWidth;
+    return Math.max(barMinWidth, Math.min(barMaxWidth, binWidth * 0.68));
+  }, [bins.length, binWidth]);
+
+  const tickIndices = useMemo(() => {
+    if (bins.length === 0 || innerWidth === 0) return [];
+    const maxLabels = Math.max(1, Math.floor(innerWidth / minLabelPx));
+    const step = Math.max(1, Math.ceil(bins.length / maxLabels));
+    const result: number[] = [];
+    for (let i = 0; i < bins.length; i += step) {
+      result.push(i);
     }
+    return result;
+  }, [bins.length, innerWidth]);
+
+  const getIndexFromClientX = (clientX: number) => {
+    if (!svgRef.current || bins.length === 0 || binWidth <= 0) return 0;
     const rect = svgRef.current.getBoundingClientRect();
     const x = clientX - rect.left - chartPadding;
-    const rawIndex = binWidth > 0 ? Math.floor(x / binWidth) : 0;
-    return Math.max(0, Math.min(bins.length - 1, rawIndex));
-  };
-
-  const startSelection = (clientX: number) => {
-    const index = getIndexFromClientX(clientX);
-    setSelection({ startIndex: index, endIndex: index, active: true });
-  };
-
-  const updateSelection = (clientX: number) => {
-    setSelection((prev) => {
-      if (!prev || !prev.active) {
-        return prev;
-      }
-      const index = getIndexFromClientX(clientX);
-      if (index === prev.endIndex) {
-        return prev;
-      }
-      return { ...prev, endIndex: index };
-    });
+    const raw = Math.floor(x / binWidth);
+    return Math.max(0, Math.min(bins.length - 1, raw));
   };
 
   const finishSelection = () => {
     setSelection((prev) => {
-      if (!prev || !prev.active || bins.length === 0) {
-        return prev;
-      }
+      if (!prev || !prev.active || bins.length === 0) return prev;
       const minIndex = Math.min(prev.startIndex, prev.endIndex);
       const maxIndex = Math.max(prev.startIndex, prev.endIndex);
       const startTs = bins[minIndex]?.startTs ?? bins[minIndex]?.centerTs;
@@ -164,35 +111,18 @@ function SamplesTimeline({
     });
   };
 
-  const handleHover = (clientX: number, clientY: number) => {
-    if (selection?.active) {
-      return;
-    }
-    const index = getIndexFromClientX(clientX);
-    setHoverIndex(index);
-    if (svgRef.current) {
-      const rect = svgRef.current.getBoundingClientRect();
-      setHoverPoint({ x: clientX - rect.left, y: clientY - rect.top });
-    }
-  };
-
   const selectionBounds = useMemo(() => {
-    if (!selection) {
-      return null;
-    }
-    const minIndex = Math.min(selection.startIndex, selection.endIndex);
-    const maxIndex = Math.max(selection.startIndex, selection.endIndex);
+    if (!selection) return null;
     return {
-      minIndex,
-      maxIndex,
-      active: selection.active
+      minIndex: Math.min(selection.startIndex, selection.endIndex),
+      maxIndex: Math.max(selection.startIndex, selection.endIndex)
     };
   }, [selection]);
 
   return (
-    <div className="samples-card" ref={containerRef}>
+    <div className="timeline-chart-wrap" ref={containerRef}>
       <svg
-        className="samples-svg"
+        className="timeline-svg"
         width="100%"
         height={plotHeight + axisHeight}
         role="img"
@@ -201,11 +131,7 @@ function SamplesTimeline({
       >
         <g transform={`translate(${chartPadding}, 0)`}>
           {tickIndices.map((index) => {
-            const x = xScale(index);
-            if (x === undefined) {
-              return null;
-            }
-            const center = x + xScale.bandwidth() / 2;
+            const center = (index + 0.5) * binWidth;
             return (
               <line
                 key={`grid-${index}`}
@@ -217,29 +143,25 @@ function SamplesTimeline({
               />
             );
           })}
+
           {bins.map((bin, index) => {
-            const x = xScale(index);
-            if (x === undefined) {
-              return null;
-            }
-            const barHeight = Math.max(2, plotHeight - yScale(bin.value));
-            const center = x + xScale.bandwidth() / 2;
-            const fullLabel = formatFull(new Date(bin.centerTs));
+            const ratio = maxValue > 0 ? bin.value / maxValue : 0;
+            const barHeight = Math.max(2, ratio * (plotHeight - 4));
+            const center = (index + 0.5) * binWidth;
             return (
               <rect
-                key={`${bin.centerTs}-${bin.value}`}
-                className="sample-bar"
+                key={`${bin.centerTs}-${index}`}
+                className={`sample-bar ${hoverIndex === index ? "hovered" : ""}`}
                 x={center - barWidth / 2}
                 y={plotHeight - barHeight}
                 width={barWidth}
                 height={barHeight}
                 rx={2}
                 ry={2}
-              >
-                <title>{`${bin.value} samples\n${fullLabel}`}</title>
-              </rect>
+              />
             );
           })}
+
           {selectionBounds ? (
             <rect
               className="samples-selection"
@@ -252,17 +174,15 @@ function SamplesTimeline({
               height={plotHeight}
               rx={4}
               ry={4}
-            ></rect>
+            />
           ) : null}
+
           {tickIndices.map((index) => {
-            const x = xScale(index);
-            if (x === undefined) {
-              return null;
-            }
-            const center = x + xScale.bandwidth() / 2;
+            const center = (index + 0.5) * binWidth;
             const bin = bins[index];
-            const label = bin ? formatTime(new Date(bin.centerTs)) : "";
-            const fullLabel = bin ? formatFull(new Date(bin.centerTs)) : "";
+            const label = bin
+              ? formatAxisTime(new Date(bin.centerTs), spanMs)
+              : "";
             return (
               <g key={`tick-${index}`} transform={`translate(${center}, 0)`}>
                 <line
@@ -270,21 +190,21 @@ function SamplesTimeline({
                   x1={0}
                   x2={0}
                   y1={plotHeight}
-                  y2={plotHeight + 8}
+                  y2={plotHeight + 5}
                 />
                 <text
                   className="samples-tick-label"
                   x={0}
-                  y={plotHeight + axisHeight / 2 + 2}
+                  y={plotHeight + 16}
                   textAnchor="middle"
                   dominantBaseline="middle"
                 >
                   {label}
                 </text>
-                {fullLabel ? <title>{fullLabel}</title> : null}
               </g>
             );
           })}
+
           <rect
             className="samples-overlay"
             x={0}
@@ -292,51 +212,64 @@ function SamplesTimeline({
             width={innerWidth}
             height={plotHeight}
             onPointerDown={(event) => {
-              if (bins.length === 0) {
-                return;
-              }
+              if (bins.length === 0) return;
               event.currentTarget.setPointerCapture(event.pointerId);
-              startSelection(event.clientX);
+              const idx = getIndexFromClientX(event.clientX);
+              setHoverIndex(null);
+              setHoverPoint(null);
+              setSelection({ startIndex: idx, endIndex: idx, active: true });
             }}
             onPointerMove={(event) => {
               if (selection?.active) {
-                updateSelection(event.clientX);
+                const idx = getIndexFromClientX(event.clientX);
+                setSelection((prev) =>
+                  prev && prev.active && prev.endIndex !== idx
+                    ? { ...prev, endIndex: idx }
+                    : prev
+                );
                 return;
               }
-              handleHover(event.clientX, event.clientY);
+              if (bins.length === 0 || !svgRef.current) return;
+              const idx = getIndexFromClientX(event.clientX);
+              const rect = svgRef.current.getBoundingClientRect();
+              setHoverIndex(idx);
+              setHoverPoint({
+                x: event.clientX - rect.left,
+                y: Math.max(4, event.clientY - rect.top)
+              });
             }}
             onPointerUp={(event) => {
-              if (!selection?.active) {
-                return;
+              if (!selection?.active) return;
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                event.currentTarget.releasePointerCapture(event.pointerId);
               }
-              event.currentTarget.releasePointerCapture(event.pointerId);
-              updateSelection(event.clientX);
               finishSelection();
             }}
             onPointerLeave={() => {
               setHoverIndex(null);
               setHoverPoint(null);
             }}
-          >
-          </rect>
+          />
         </g>
       </svg>
+
       {hoverIndex !== null && hoverPoint && bins[hoverIndex] ? (
         <ChartTooltip
           x={hoverPoint.x}
           y={hoverPoint.y}
+          containerWidth={width}
           lines={[
-            `${bins[hoverIndex].value} samples`,
-            formatFull(new Date(bins[hoverIndex].centerTs))
+            `${formatProfileValueDetailed(bins[hoverIndex].value, profileType)} ${formatProfileUnitLabel(profileType)}`,
+            formatFullDateTime(new Date(bins[hoverIndex].centerTs))
           ]}
         />
       ) : null}
+
       {loading && bins.length === 0 ? (
-        <div className="samples-loading">Loading samples...</div>
+        <div className="timeline-loading">Loading samples timeline…</div>
       ) : null}
     </div>
   );
 }
 
-export type { SampleBin };
 export default SamplesTimeline;

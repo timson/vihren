@@ -59,3 +59,49 @@ func TestGetTruncatedNameAndSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestIdentFrameLangAndSpecialType(t *testing.T) {
+	tests := []struct {
+		frame       string
+		wantLang    string
+		wantSpecial string
+	}{
+		// Python 3.12+ perf trampoline frames (contains :: but ends in _[p])
+		{frame: "py::run_worker:/app/worker.py:42_[p]", wantLang: Python, wantSpecial: ""},
+		{frame: "py::<module>:/app/main.py:1_[p]", wantLang: Python, wantSpecial: ""},
+		// Native-in-Python frames (py-spy --native / PyPerf)
+		{frame: "PyEval_EvalFrameDefault_[pn]", wantLang: Python, wantSpecial: PythonNative},
+		{frame: "at::native::matmul_[pn]", wantLang: Python, wantSpecial: PythonNative},
+		// Mangled Rust v0 & legacy
+		{frame: "_RNvCs1234_4core3fmt5write", wantLang: Rust, wantSpecial: ""},
+		{frame: "_ZN4core3ptr13drop_in_place17h0123456789abcdefE", wantLang: Rust, wantSpecial: ""},
+		// Demangled Rust frames (must NOT fall back to C++)
+		{frame: "my_crate::handler::{{closure#0}}", wantLang: Rust, wantSpecial: ""},
+		{frame: "core::ops::function::FnOnce::call_once{{vtable.shim}}", wantLang: Rust, wantSpecial: ""},
+		{frame: "my_app::worker::{shim:vtable#0}", wantLang: Rust, wantSpecial: ""},
+		{frame: "<tokio::runtime::task::Core<T,S> as core::future::Future>::poll", wantLang: Rust, wantSpecial: ""},
+		{frame: "core::slice::sort::quicksort", wantLang: Rust, wantSpecial: ""},
+		{frame: "alloc::vec::Vec<T>::push", wantLang: Rust, wantSpecial: ""},
+		{frame: "std::sys::pal::unix::thread::Thread::new", wantLang: Rust, wantSpecial: ""},
+		{frame: "std::thread::Builder::spawn_unchecked_", wantLang: Rust, wantSpecial: ""},
+		{frame: "tokio::runtime::scheduler::multi_thread::worker::run", wantLang: Rust, wantSpecial: ""},
+		{frame: "serde::de::Deserializer::deserialize_struct", wantLang: Rust, wantSpecial: ""},
+		{frame: "my_service::parse_payload::h0123456789abcdef", wantLang: Rust, wantSpecial: ""},
+		// C++ frames must still map to C++
+		{frame: "DB::PipelineExecutor::executeImpl", wantLang: Cpp, wantSpecial: ""},
+		{frame: "std::vector<int>::push_back", wantLang: Cpp, wantSpecial: ""},
+		{frame: "std::__cxx11::basic_string<char>::append", wantLang: Cpp, wantSpecial: ""},
+		// Kernel & Go
+		{frame: "ep_poll_[k]", wantLang: Kernel, wantSpecial: ""},
+		{frame: "runtime.schedule", wantLang: Go, wantSpecial: ""},
+		{frame: "net/http.(*conn).serve", wantLang: MayBeGo, wantSpecial: ""},
+	}
+
+	for _, tc := range tests {
+		gotLang, gotSpecial := IdentFrameLangAndSpecialType(tc.frame)
+		if gotLang != tc.wantLang || gotSpecial != tc.wantSpecial {
+			t.Errorf("IdentFrameLangAndSpecialType(%q) = (%q, %q), want (%q, %q)",
+				tc.frame, gotLang, gotSpecial, tc.wantLang, tc.wantSpecial)
+		}
+	}
+}

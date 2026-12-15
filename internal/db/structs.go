@@ -21,6 +21,7 @@ import "time"
 type StackRecord struct {
 	Timestamp        time.Time
 	Service          string
+	ProfileType      string
 	InstanceType     string
 	ContainerEnvName string
 	HostName         string
@@ -38,6 +39,7 @@ type MetricRecord struct {
 	HostName                 string
 	CPUAverageUsedPercent    float64
 	MemoryAverageUsedPercent float64
+	ExtMetrics               map[string]float64
 }
 
 type ProfileBlock struct {

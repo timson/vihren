@@ -53,4 +53,50 @@ describe("SearchBar", () => {
     fireEvent.click(screen.getByText("Reset"));
     expect(onReset).toHaveBeenCalled();
   });
+
+  it("displays match stats badge when provided", () => {
+    render(
+      <SearchBar
+        value="http"
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        onSubmit={vi.fn()}
+        matchCount={12}
+        matchedPercent={24.5}
+      />
+    );
+    expect(screen.getByText("24.5% · 12")).toBeDefined();
+  });
+
+  it("shows No matches badge when matchCount is 0", () => {
+    render(
+      <SearchBar
+        value="missing"
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        onSubmit={vi.fn()}
+        matchCount={0}
+        matchedPercent={0}
+      />
+    );
+    expect(screen.getByText("No matches")).toBeDefined();
+  });
+
+  it("renders regex toggle and invalid regex badge", () => {
+    const onToggleRegex = vi.fn();
+    render(
+      <SearchBar
+        value="[bad"
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        onSubmit={vi.fn()}
+        useRegex={true}
+        onToggleRegex={onToggleRegex}
+        regexError="Unterminated character class"
+      />
+    );
+    expect(screen.getByText("Invalid regex")).toBeDefined();
+    fireEvent.click(screen.getByText(".*"));
+    expect(onToggleRegex).toHaveBeenCalledOnce();
+  });
 });

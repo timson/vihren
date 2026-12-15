@@ -16,22 +16,34 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-          - -cu
-          - --token=$(GPROFILER_TOKEN)
-          - --service-name=$(GPROFILER_SERVICE)
-          - --server-host={{ .Values.gprofiler.serviceHost }}
-          - --glogger-server={{ .Values.gprofiler.serviceHost }}
-          - --no-verify
-          {{  range .Values.gprofiler.extraArguments }}
-          - {{ . }}
-          {{ end }}
+            - -cu
+            - --token=$(GPROFILER_TOKEN)
+            - --service-name=$(GPROFILER_SERVICE)
+            - --server-host={{ .Values.gprofiler.serviceHost }}
+            - --glogger-server={{ .Values.gprofiler.serviceHost }}
+            - --no-verify
+            {{- if eq (.Values.gprofiler.mode | default "cpu") "offcpu" }}
+            - --profiling-mode=offcpu
+            {{- if .Values.gprofiler.offcpuMinBlockUs }}
+            - --offcpu-min-block-us={{ .Values.gprofiler.offcpuMinBlockUs }}
+            {{- end }}
+            {{- if .Values.gprofiler.offcpuMaxBlockUs }}
+            - --offcpu-max-block-us={{ .Values.gprofiler.offcpuMaxBlockUs }}
+            {{- end }}
+            {{- if .Values.gprofiler.offcpuState }}
+            - --offcpu-state={{ .Values.gprofiler.offcpuState }}
+            {{- end }}
+            {{- end }}
+            {{- range .Values.gprofiler.extraArguments }}
+            - {{ . | quote }}
+            {{- end }}
           env:
-          - name: GPROFILER_TOKEN
-            value: {{ .Values.gprofiler.token | quote }}
-          - name: GPROFILER_SERVICE
-            value: {{ .Values.gprofiler.serviceName | quote }}
-          - name: GPROFILER_IN_K8S
-            value: {{ .Values.gprofiler.kubernetesEnabled | ternary "1" "0" | quote }}
+            - name: GPROFILER_TOKEN
+              value: {{ .Values.gprofiler.token | quote }}
+            - name: GPROFILER_SERVICE
+              value: {{ .Values.gprofiler.serviceName | quote }}
+            - name: GPROFILER_IN_K8S
+              value: {{ .Values.gprofiler.kubernetesEnabled | ternary "1" "0" | quote }}
           resources: {{ toYaml .Values.resources | nindent 12 }}
           securityContext:
             privileged: true
@@ -39,6 +51,45 @@ spec:
           volumeMounts:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- if .Values.offcpuSidecar.enabled }}
+        - name: {{ include "granulate.fullname" . }}-offcpu
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -cu
+            - --token=$(GPROFILER_TOKEN)
+            - --service-name=$(GPROFILER_SERVICE)
+            - --server-host={{ .Values.gprofiler.serviceHost }}
+            - --glogger-server={{ .Values.gprofiler.serviceHost }}
+            - --no-verify
+            - --profiling-mode=offcpu
+            {{- if .Values.offcpuSidecar.minBlockUs }}
+            - --offcpu-min-block-us={{ .Values.offcpuSidecar.minBlockUs }}
+            {{- end }}
+            {{- if .Values.offcpuSidecar.maxBlockUs }}
+            - --offcpu-max-block-us={{ .Values.offcpuSidecar.maxBlockUs }}
+            {{- end }}
+            {{- if .Values.offcpuSidecar.state }}
+            - --offcpu-state={{ .Values.offcpuSidecar.state }}
+            {{- end }}
+            {{- range .Values.offcpuSidecar.extraArguments }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: GPROFILER_TOKEN
+              value: {{ .Values.gprofiler.token | quote }}
+            - name: GPROFILER_SERVICE
+              value: {{ .Values.gprofiler.serviceName | quote }}
+            - name: GPROFILER_IN_K8S
+              value: {{ .Values.gprofiler.kubernetesEnabled | ternary "1" "0" | quote }}
+          resources: {{ toYaml .Values.offcpuSidecar.resources | nindent 12 }}
+          securityContext:
+            privileged: true
+          {{- with .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
       hostPID: true
       restartPolicy: Always
       securityContext:

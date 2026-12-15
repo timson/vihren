@@ -115,6 +115,35 @@ func TestAggregateMetricZeroPreserved(t *testing.T) {
 	}
 }
 
+func TestAggregateOffCPUProfileTypeAndExtMetrics(t *testing.T) {
+	agg := NewAggregator()
+	parsed := ParsedProfile{
+		Samples: []Sample{{
+			Stack:   []string{"main", "futex_wait_[k]"},
+			Samples: 5_000_000_000,
+		}},
+	}
+	parsed.Info.ProfilingMode = "offcpu"
+	parsed.Info.ExtMetrics = map[string]float64{"psi.io.some": 2.5}
+	task := Task{Service: "svc", Timestamp: time.Unix(100, 0)}
+
+	block := agg.Aggregate(parsed, task)
+	if len(block.Stacks) != 2 {
+		t.Fatalf("stacks len = %d", len(block.Stacks))
+	}
+	for _, rec := range block.Stacks {
+		if rec.ProfileType != "offcpu" {
+			t.Fatalf("ProfileType = %q, want offcpu", rec.ProfileType)
+		}
+		if rec.NumSamples != 5_000_000_000 {
+			t.Fatalf("NumSamples = %d, want 5000000000", rec.NumSamples)
+		}
+	}
+	if block.Metrics == nil || block.Metrics.ExtMetrics["psi.io.some"] != 2.5 {
+		t.Fatalf("expected ExtMetrics psi.io.some=2.5, got %+v", block.Metrics)
+	}
+}
+
 func TestHashFrameNonNegative(t *testing.T) {
 	if h := hashFrame(0, "frame"); h < 0 {
 		t.Fatalf("hash is negative: %d", h)
