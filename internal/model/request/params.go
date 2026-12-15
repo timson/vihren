@@ -18,12 +18,22 @@
 package request
 
 import (
+	"strings"
 	"time"
 )
 
 const (
-	BackRewindTime = 2 * time.Minute
+	BackRewindTime     = 2 * time.Minute
+	DefaultProfileType = "cpu"
 )
+
+func NormalizeProfileType(pt string) string {
+	v := strings.TrimSpace(strings.ToLower(pt))
+	if v == "" {
+		return DefaultProfileType
+	}
+	return v
+}
 
 type TimeRangeQuery struct {
 	StartTime time.Time `form:"start_datetime" time_format:"2006-01-02T15:04:05" time_utc:"1"`
@@ -72,12 +82,13 @@ type MetricsRQLFilters struct {
 type FlameGraphQuery struct {
 	TimeRangeQuery
 	FiltersQuery
-	Service    string `form:"service,default=0"`
-	Filter     string `form:"filter"`
-	StacksNum  int    `form:"stacks_num,default=10000"`
-	Sample     int    `form:"sample,default=1"`
-	Resolution string `form:"resolution,default=multi" binding:"oneof=multi hour day raw"`
-	Format     string `form:"format,default=flamegraph" binding:"oneof=flamegraph collapsed_file svg"`
+	Service     string `form:"service,default=0"`
+	ProfileType string `form:"profile_type,default=cpu"`
+	Filter      string `form:"filter"`
+	StacksNum   int    `form:"stacks_num,default=10000"`
+	Sample      int    `form:"sample,default=1"`
+	Resolution  string `form:"resolution,default=multi" binding:"oneof=multi hour day raw"`
+	Format      string `form:"format,default=flamegraph" binding:"oneof=flamegraph collapsed_file svg"`
 }
 
 func (p *FlameGraphQuery) FilterQuery() string {
@@ -88,11 +99,12 @@ type QueryMetaQuery struct {
 	TimeRangeQuery
 	FiltersQuery
 	Service      string `form:"service" binding:"required"`
+	ProfileType  string `form:"profile_type,default=cpu"`
 	FunctionName string `form:"function_name"`
 	Filter       string `form:"filter"`
 	Resolution   string `form:"resolution,default=hour" binding:"oneof=none hour day raw"`
 	Interval     string `form:"interval"`
-	LookupTarget string `form:"lookup_for" binding:"required,oneof=container hostname instance_type workload time time_range instance_type_count samples"`
+	LookupTarget string `form:"lookup_for" binding:"required,oneof=container hostname instance_type workload time time_range instance_type_count samples profile_type function_timeline"`
 }
 
 func (p *QueryMetaQuery) FilterQuery() string {
@@ -107,8 +119,9 @@ type ServicesQuery struct {
 type SessionsCountQuery struct {
 	TimeRangeQuery
 	FiltersQuery
-	Service string `form:"service" binding:"required"`
-	Filter  string `form:"filter"`
+	Service     string `form:"service" binding:"required"`
+	ProfileType string `form:"profile_type,default=cpu"`
+	Filter      string `form:"filter"`
 }
 
 func (p *SessionsCountQuery) FilterQuery() string {
@@ -132,8 +145,9 @@ type MetricsSummaryQuery struct {
 type SummaryQuery struct {
 	TimeRangeQuery
 	FiltersQuery
-	Service string `form:"service" binding:"required"`
-	Filter  string `form:"filter"`
+	Service     string `form:"service" binding:"required"`
+	ProfileType string `form:"profile_type,default=cpu"`
+	Filter      string `form:"filter"`
 }
 
 func (p *SummaryQuery) FilterQuery() string {

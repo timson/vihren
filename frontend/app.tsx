@@ -1,455 +1,320 @@
-import { Loader, Text } from "@mantine/core";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle } from "lucide-react";
 import Sidebar from "./components/sidebar";
-import StatsBar from "./components/statsbar";
 import TopBar from "./components/topbar";
-import RuntimeLegend from "./components/runtimelegend";
-import ExportBar from "./components/exportbar";
-import SamplesTimeline, { type SampleBin } from "./components/samplesTimeline";
-import MetricsTimeline from "./components/metricsTimeline";
+import ActiveFiltersBar from "./components/ActiveFiltersBar";
+import StatsBar from "./components/statsbar";
+import TimelinePanel from "./components/TimelinePanel";
+import ProfilerWorkspace from "./components/ProfilerWorkspace";
+import CompareView from "./components/CompareView";
+import ServicesOverviewView from "./components/ServicesOverviewView";
+import StorageStatusView from "./components/StorageStatusView";
+import type { FlamegraphCanvasHandle } from "./components/FlamegraphCanvas";
+import type { SampleBin } from "./components/samplesTimeline";
+import { useProfilingData } from "./hooks/useProfilingData";
 import {
   allRuntimeKeys,
   filterFlamegraphData,
-  legendItems,
-  applyFlamegraphSearch,
-  renderFlamegraph
+  pruneHiddenFrames
 } from "./lib/flamegraph";
+import { buildExportFilename, triggerBackendDownload } from "./lib/export";
 import {
   formatDateTimeLocal,
-  formatForApi,
   getInitialTimeState,
   parseRangeToMs,
   syncTimeToUrl,
   timeRanges
 } from "./lib/time";
 import type {
-  FilterValue,
-  FlamegraphResponse,
-  QueryMetaResponse,
-  RuntimeKey,
-  SampleCountResponse,
-  SamplePoint,
-  MetricsGraphResponse,
-  MetricsSummary,
-  SummaryResponse,
-  SummaryStats,
-  ServiceResponse
+  ActivePage,
+  AutoRefreshInterval,
+  ExplorerViewMode,
+  GraphViewMode,
+  ProfileType,
+  RuntimeKey
 } from "./types";
 
-const API = {
-  services: "/api/v1/services",
-  flamegraph: "/api/v1/flamegraph",
-  queryMeta: "/api/v1/query",
-  metricsGraph: "/api/v1/metrics/graph",
-  summary: "/api/v1/summary"
-};
+const FILTER_STORAGE_KEY = "flamedb:selected_filters";
+const STACKS_NUM_STORAGE_KEY = "flamedb:stacks_num";
+const DEFAULT_STACKS_NUM = 10000;
 
-const metaTargets = [
-  { label: "Hostname", lookupFor: "hostname" },
-  { label: "Container", lookupFor: "container" },
-  { label: "Workload", lookupFor: "workload" }
-] as const;
+function readInitialUrlState() {
+  const params = new URLSearchParams(window.location.search);
+  const pageParam = params.get("page");
+  const page: ActivePage =
+    pageParam === "services" ||
+    pageParam === "compare" ||
+    pageParam === "storage"
+      ? pageParam
+      : "profiler";
+  const service = params.get("service") ?? "";
+  const ptParam = params.get("profile_type");
+  const profileType: ProfileType =
+    ptParam === "offcpu" || ptParam === "allocation" || ptParam === "cpu"
+      ? ptParam
+      : "cpu";
+  const viewParam = params.get("view");
+  const viewMode: ExplorerViewMode =
+    viewParam === "table" ||
+    viewParam === "split" ||
+    viewParam === "sandwich" ||
+    viewParam === "flamegraph"
+      ? viewParam
+      : "flamegraph";
+  const search = params.get("search") ?? "";
+  const useRegex = params.get("regex") === "1";
+  const app = params.get("app") ?? "";
+  const fn = params.get("fn") ?? "";
+  const hiddenFrames = params.getAll("hide").filter(Boolean);
+  const urlFilters = params.getAll("filter").filter(Boolean);
 
-const filterStorageKey = "flamedb:selected_filters";
-const stacksNumStorageKey = "flamedb:stacks_num";
-const defaultStacksNum = 10000;
+  return {
+    page,
+    service,
+    profileType,
+    viewMode,
+    search,
+    useRegex,
+    app,
+    fn,
+    hiddenFrames,
+    urlFilters
+  };
+}
+
+function readStoredFilters(urlFilters: string[]): string[] {
+  if (urlFilters.length > 0) return urlFilters;
+  try {
+    const raw = localStorage.getItem(FILTER_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function readStoredStacksNum(): number {
+  const stored = localStorage.getItem(STACKS_NUM_STORAGE_KEY);
+  if (stored) {
+    const parsed = Number(stored);
+    if (!Number.isNaN(parsed) && parsed >= 1000 && parsed <= 100000) {
+      return parsed;
+    }
+  }
+  return DEFAULT_STACKS_NUM;
+}
 
 function App() {
-  const [services, setServices] = useState<ServiceResponse[]>([]);
-  const [selectedService, setSelectedService] = useState("");
-  const [graphData, setGraphData] = useState<FlamegraphResponse | null>(null);
-  const [loadingServices, setLoadingServices] = useState(true);
-  const [loadingGraph, setLoadingGraph] = useState(false);
+  const [initialUrl] = useState(readInitialUrlState);
+  const [activePage, setActivePage] = useState<ActivePage>(initialUrl.page);
+  const [selectedService, setSelectedService] = useState(initialUrl.service);
+  const [profileType, setProfileType] = useState<ProfileType>(
+    initialUrl.profileType
+  );
+  const [viewMode, setViewMode] = useState<ExplorerViewMode>(
+    initialUrl.viewMode
+  );
   const [timePickerOpen, setTimePickerOpen] = useState(false);
 
-  // Compute once from URL on first render; relative ranges recalculate from
-  // current time so they're always fresh, absolute ranges restore as-is.
   const [initialTimeState] = useState(() =>
     getInitialTimeState(timeRanges.map((r) => r.value))
   );
   const [timeRange, setTimeRange] = useState(initialTimeState.timeRange);
   const [startTime, setStartTime] = useState(initialTimeState.start);
   const [endTime, setEndTime] = useState(initialTimeState.end);
-  const [appliedStartTime, setAppliedStartTime] = useState(initialTimeState.start);
+  const [appliedStartTime, setAppliedStartTime] = useState(
+    initialTimeState.start
+  );
   const [appliedEndTime, setAppliedEndTime] = useState(initialTimeState.end);
-  const [filterOptions, setFilterOptions] = useState<
-    { group: string; lookupFor: string; items: { value: string; label: string }[] }[]
-  >([]);
-  const [selectedFilters, setSelectedFilters] = useState<string[]>([]);
-  const [loadingFilters, setLoadingFilters] = useState(false);
-  const [sampleCounts, setSampleCounts] = useState<SamplePoint[]>([]);
-  const [loadingSamples, setLoadingSamples] = useState(false);
+
+  const [selectedFilters, setSelectedFilters] = useState<string[]>(() =>
+    readStoredFilters(initialUrl.urlFilters)
+  );
   const [samplesResetKey, setSamplesResetKey] = useState(0);
-  const [searchValue, setSearchValue] = useState("");
-  const [graphView, setGraphView] = useState<"samples" | "cpu" | "memory">(
-    "samples"
+  const [searchValue, setSearchValue] = useState(initialUrl.search);
+  const [useRegex, setUseRegex] = useState(initialUrl.useRegex);
+  const [inspectedFunction, setInspectedFunction] = useState(initialUrl.fn);
+  const [pinnedFunction, setPinnedFunction] = useState("");
+  const [hiddenFrames, setHiddenFrames] = useState<string[]>(
+    initialUrl.hiddenFrames
   );
-  const [metricsGraph, setMetricsGraph] = useState<MetricsSummary[]>([]);
-  const [loadingMetrics, setLoadingMetrics] = useState(false);
-  const [summaryStats, setSummaryStats] = useState<SummaryStats | null>(null);
-  const [loadingSummary, setLoadingSummary] = useState(false);
-  const [selectedRootFrame, setSelectedRootFrame] = useState("");
-  const [enabledRuntimes, setEnabledRuntimes] = useState<RuntimeKey[]>(
-    () => allRuntimeKeys
-  );
-  const [stacksNum, setStacksNum] = useState<number>(() => {
-    const stored = localStorage.getItem(stacksNumStorageKey);
-    if (stored) {
-      const parsed = Number(stored);
-      if (!Number.isNaN(parsed) && parsed >= 1000 && parsed <= 100000) return parsed;
+  const [graphView, setGraphView] = useState<GraphViewMode>("samples");
+  const [selectedRootFrame, setSelectedRootFrame] = useState(initialUrl.app);
+  const [enabledRuntimes, setEnabledRuntimes] =
+    useState<RuntimeKey[]>(allRuntimeKeys);
+  const [stacksNum, setStacksNum] = useState<number>(readStoredStacksNum);
+  const [autoRefreshMs, setAutoRefreshMs] = useState<AutoRefreshInterval>(0);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(selectedFilters));
+  }, [selectedFilters]);
+
+  // Keep deep-link URL params synchronized with current explorer state
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const setOrDelete = (key: string, val: string) => {
+      if (val) url.searchParams.set(key, val);
+      else url.searchParams.delete(key);
+    };
+
+    setOrDelete("page", activePage === "profiler" ? "" : activePage);
+    setOrDelete("service", selectedService);
+    setOrDelete("profile_type", profileType === "cpu" ? "" : profileType);
+    setOrDelete("view", viewMode === "flamegraph" ? "" : viewMode);
+    setOrDelete("search", searchValue.trim());
+    setOrDelete("regex", useRegex ? "1" : "");
+    setOrDelete("app", selectedRootFrame);
+    setOrDelete("fn", viewMode === "sandwich" ? inspectedFunction : "");
+
+    url.searchParams.delete("hide");
+    for (const h of hiddenFrames) {
+      url.searchParams.append("hide", h);
     }
-    return defaultStacksNum;
-  });
+
+    url.searchParams.delete("filter");
+    for (const f of selectedFilters) {
+      url.searchParams.append("filter", f);
+    }
+
+    window.history.replaceState({}, "", url.toString());
+  }, [
+    activePage,
+    selectedService,
+    profileType,
+    viewMode,
+    searchValue,
+    useRegex,
+    selectedRootFrame,
+    inspectedFunction,
+    hiddenFrames,
+    selectedFilters
+  ]);
 
   const handleStacksNumChange = useCallback((value: number) => {
     const clamped = Math.max(1000, Math.min(100000, value));
     setStacksNum(clamped);
-    localStorage.setItem(stacksNumStorageKey, String(clamped));
+    localStorage.setItem(STACKS_NUM_STORAGE_KEY, String(clamped));
   }, []);
 
+  const getEffectiveTimes = useCallback((): [string, string] => {
+    if (timeRange !== "custom") {
+      const now = new Date();
+      return [
+        formatDateTimeLocal(
+          new Date(now.getTime() - parseRangeToMs(timeRange))
+        ),
+        formatDateTimeLocal(now)
+      ];
+    }
+    return [appliedStartTime, appliedEndTime];
+  }, [timeRange, appliedStartTime, appliedEndTime]);
+
+  const {
+    services,
+    loadingServices,
+    availableProfileTypes,
+    graphData,
+    loadingGraph,
+    filterOptions,
+    loadingFilters,
+    sampleCounts,
+    loadingSamples,
+    functionTimeline,
+    loadingFunctionTimeline,
+    metricsGraph,
+    loadingMetrics,
+    summaryStats,
+    loadingSummary,
+    error,
+    refreshAll
+  } = useProfilingData({
+    selectedService,
+    profileType,
+    pinnedFunction,
+    onSelectDefaultService: setSelectedService,
+    selectedFilters,
+    onReconcileFilters: setSelectedFilters,
+    appliedStartTime,
+    appliedEndTime,
+    getEffectiveTimes,
+    stacksNum,
+    graphView,
+    autoRefreshMs
+  });
+
+  // Global keyboard shortcuts: "/" focuses search, "r" refreshes
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key === "/" && activePage === "profiler") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === "r" && activePage === "profiler") {
+        e.preventDefault();
+        refreshAll();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [activePage, refreshAll]);
+
   const serviceOptions = useMemo(
-    () =>
-      services.map((service) => ({
-        value: service,
-        label: service
-      })),
+    () => services.map((service) => ({ value: service, label: service })),
     [services]
   );
 
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(filterStorageKey);
-      if (!raw) {
-        return;
-      }
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        setSelectedFilters(parsed.filter((value) => typeof value === "string"));
-      }
-    } catch {
-      setSelectedFilters([]);
-    }
-  }, []);
-
-  useEffect(() => {
-    localStorage.setItem(filterStorageKey, JSON.stringify(selectedFilters));
-  }, [selectedFilters]);
-
-  const applyFiltersToUrl = useCallback(
-    (url: URL) => {
-      selectedFilters.forEach((value) => {
-        const separator = value.indexOf(":");
-        if (separator <= 0) {
-          return;
-        }
-        let key = value.slice(0, separator);
-        const item = value.slice(separator + 1);
-        if (!item) {
-          return;
-        }
-        url.searchParams.append(key, item);
-      });
-    },
-    [selectedFilters]
-  );
-
-  const loadServices = useCallback(async (startValue: string, endValue: string) => {
-    setLoadingServices(true);
-    try {
-      const url = new URL(API.services, window.location.origin);
-      url.searchParams.set("start_datetime", formatForApi(startValue));
-      url.searchParams.set("end_datetime", formatForApi(endValue));
-      const response = await fetch(url.toString());
-      if (!response.ok) {
-        throw new Error(`Services request failed (${response.status})`);
-      }
-      const payload = await response.json();
-      const result = Array.isArray(payload?.result) ? payload.result : [];
-      setServices(result);
-    } catch (err) {
-      setServices([]);
-    } finally {
-      setLoadingServices(false);
-    }
-  }, []);
-
-  const buildMetaUrl = useCallback(
-    (serviceId: string, startValue: string, endValue: string, lookupFor: string) => {
-      const url = new URL(API.queryMeta, window.location.origin);
-      url.searchParams.set("service", serviceId);
-      url.searchParams.set("start_datetime", formatForApi(startValue));
-      url.searchParams.set("end_datetime", formatForApi(endValue));
-      url.searchParams.set("lookup_for", lookupFor);
-      applyFiltersToUrl(url);
-      return url.toString();
-    },
-    [applyFiltersToUrl]
-  );
-
-  const loadFilterOptions = useCallback(
-    async (serviceId: string, startValue: string, endValue: string) => {
-      if (!serviceId) {
-        setFilterOptions([]);
-        setSelectedFilters([]);
-        return;
-      }
-      setLoadingFilters(true);
-      try {
-        const results = await Promise.all(
-          metaTargets.map(async (target) => {
-            const response = await fetch(
-              buildMetaUrl(serviceId, startValue, endValue, target.lookupFor)
-            );
-            if (!response.ok) {
-              throw new Error(`Filters request failed (${response.status})`);
-            }
-            const payload = (await response.json()) as QueryMetaResponse;
-            const rawValues = Array.isArray(payload?.result)
-              ? payload.result
-              : [];
-            const names = rawValues
-              .map((item) =>
-                typeof item === "string" ? item : (item as FilterValue)?.name
-              )
-              .filter((value): value is string => Boolean(value));
-            return {
-              group: target.label,
-              lookupFor: target.lookupFor,
-              items: names.map((name) => ({
-                value: `${target.lookupFor}:${name}`,
-                label: name
-              }))
-            };
-          })
-        );
-        const groupedOptions = results.filter((group) => group.items.length > 0);
-        setFilterOptions(groupedOptions);
-        setSelectedFilters((prev) => {
-          const allowed = new Set(
-            groupedOptions.flatMap((group) => group.items.map((item) => item.value))
-          );
-          const next = prev.filter((value) => allowed.has(value));
-          if (next.length === prev.length && next.every((value, index) => value === prev[index])) {
-            return prev;
-          }
-          return next;
-        });
-      } catch (err) {
-        setFilterOptions([]);
-        setSelectedFilters([]);
-      } finally {
-        setLoadingFilters(false);
-      }
-    },
-    [buildMetaUrl]
-  );
-
-  const loadSampleCounts = useCallback(
-    async (serviceId: string, startValue: string, endValue: string) => {
-      if (!serviceId) {
-        setSampleCounts([]);
-        return;
-      }
-      setLoadingSamples(true);
-      try {
-        const response = await fetch(
-          buildMetaUrl(serviceId, startValue, endValue, "samples")
-        );
-        if (!response.ok) {
-          throw new Error(`Samples request failed (${response.status})`);
-        }
-        const payload = (await response.json()) as SampleCountResponse;
-        const result = Array.isArray(payload?.result) ? payload.result : [];
-        const sorted = [...result].sort(
-          (a, b) => new Date(a.time).getTime() - new Date(b.time).getTime()
-        );
-        setSampleCounts(sorted);
-      } catch (err) {
-        setSampleCounts([]);
-      } finally {
-        setLoadingSamples(false);
-      }
-    },
-    [buildMetaUrl]
-  );
-
-  const buildFlamegraphUrl = useCallback(
-    (serviceId: string, startValue: string, endValue: string) => {
-      const url = new URL(API.flamegraph, window.location.origin);
-      url.searchParams.set("service", serviceId);
-      url.searchParams.set("start_datetime", formatForApi(startValue));
-      url.searchParams.set("end_datetime", formatForApi(endValue));
-      url.searchParams.set("stacks_num", String(stacksNum));
-      applyFiltersToUrl(url);
-      return url.toString();
-    },
-    [applyFiltersToUrl, stacksNum]
-  );
-
-  const applyMetricsFiltersToUrl = useCallback(
-    (url: URL) => {
-      const metricsKeys = new Set(["hostname", "instance_type"]);
-      selectedFilters.forEach((value) => {
-        const separator = value.indexOf(":");
-        if (separator <= 0) return;
-        const key = value.slice(0, separator);
-        const item = value.slice(separator + 1);
-        if (item && metricsKeys.has(key)) {
-          url.searchParams.append(key, item);
-        }
-      });
-    },
-    [selectedFilters]
-  );
-
-  const buildMetricsUrl = useCallback(
-    (serviceId: string, startValue: string, endValue: string) => {
-      const url = new URL(API.metricsGraph, window.location.origin);
-      url.searchParams.set("service", serviceId);
-      url.searchParams.set("start_datetime", formatForApi(startValue));
-      url.searchParams.set("end_datetime", formatForApi(endValue));
-      applyMetricsFiltersToUrl(url);
-      return url.toString();
-    },
-    [applyMetricsFiltersToUrl]
-  );
-
-  const buildSummaryUrl = useCallback(
-    (serviceId: string, startValue: string, endValue: string) => {
-      const url = new URL(API.summary, window.location.origin);
-      url.searchParams.set("service", serviceId);
-      url.searchParams.set("start_datetime", formatForApi(startValue));
-      url.searchParams.set("end_datetime", formatForApi(endValue));
-      applyFiltersToUrl(url);
-      return url.toString();
-    },
-    [applyFiltersToUrl]
-  );
-
-  const loadMetricsGraph = useCallback(
-    async (serviceId: string, startValue: string, endValue: string) => {
-      if (!serviceId) {
-        setMetricsGraph([]);
-        return;
-      }
-      setLoadingMetrics(true);
-      try {
-        const response = await fetch(
-          buildMetricsUrl(serviceId, startValue, endValue)
-        );
-        if (!response.ok) {
-          throw new Error(`Metrics request failed (${response.status})`);
-        }
-        const payload = (await response.json()) as MetricsGraphResponse;
-        const result = Array.isArray(payload?.result) ? payload.result : [];
-        const sorted = [...result].sort(
-          (a, b) =>
-            new Date(a.time ?? 0).getTime() - new Date(b.time ?? 0).getTime()
-        );
-        setMetricsGraph(sorted);
-      } catch (err) {
-        setMetricsGraph([]);
-      } finally {
-        setLoadingMetrics(false);
-      }
-    },
-    [buildMetricsUrl]
-  );
-
-  const loadSummaryStats = useCallback(
-    async (serviceId: string, startValue: string, endValue: string) => {
-      if (!serviceId) {
-        setSummaryStats(null);
-        return;
-      }
-      setLoadingSummary(true);
-      try {
-        const response = await fetch(
-          buildSummaryUrl(serviceId, startValue, endValue)
-        );
-        if (!response.ok) {
-          throw new Error(`Summary request failed (${response.status})`);
-        }
-        const payload = (await response.json()) as SummaryResponse;
-        setSummaryStats(payload?.result ?? null);
-      } catch {
-        setSummaryStats(null);
-      } finally {
-        setLoadingSummary(false);
-      }
-    },
-    [buildSummaryUrl]
-  );
-
-  const loadFlamegraph = useCallback(
-    async (serviceId: string, startValue?: string, endValue?: string) => {
-      if (!serviceId) {
-        return;
-      }
-      const resolvedStart = startValue ?? startTime;
-      const resolvedEnd = endValue ?? endTime;
-      setLoadingGraph(true);
-        try {
-        const response = await fetch(
-          buildFlamegraphUrl(serviceId, resolvedStart, resolvedEnd)
-        );
-        if (!response.ok) {
-          throw new Error(`Flamegraph request failed (${response.status})`);
-        }
-        const payload = (await response.json()) as FlamegraphResponse;
-        setGraphData(payload);
-      } catch (err) {
-        setGraphData(null);
-      } finally {
-        setLoadingGraph(false);
-      }
-    },
-    [buildFlamegraphUrl, startTime, endTime]
-  );
-
   const filteredGraphData = useMemo(() => {
-    if (!graphData) {
-      return null;
-    }
-    return filterFlamegraphData(graphData, enabledRuntimes);
-  }, [graphData, enabledRuntimes]);
+    if (!graphData) return null;
+    const byRuntime = filterFlamegraphData(graphData, enabledRuntimes);
+    if (!byRuntime) return null;
+    return pruneHiddenFrames(byRuntime, hiddenFrames);
+  }, [graphData, enabledRuntimes, hiddenFrames]);
 
   const rootFrameOptions = useMemo(() => {
     const options = [{ value: "", label: "All apps" }];
     const children = filteredGraphData?.children ?? [];
-    if (children.length === 0) {
-      return options;
-    }
+    if (children.length === 0) return options;
+
     const total =
       filteredGraphData?.value ??
       children.reduce((sum, child) => sum + (child.value ?? 0), 0);
+
     const entries = children
       .map((child) => {
-        const value = child.value ?? 0;
-        const percent = total > 0 ? (value / total) * 100 : 0;
-        return {
-          name: child.name ?? "",
-          percent
-        };
+        const val = child.value ?? 0;
+        const percent = total > 0 ? (val / total) * 100 : 0;
+        return { name: child.name ?? "", percent };
       })
-      .filter((entry) => entry.name);
-    entries.sort((a, b) => b.percent - a.percent);
-    entries.forEach((entry) => {
+      .filter((e) => e.name)
+      .sort((a, b) => b.percent - a.percent);
+
+    for (const entry of entries) {
       options.push({
         value: entry.name,
         label: `${entry.name} (${entry.percent.toFixed(1)}%)`
       });
-    });
+    }
     return options;
   }, [filteredGraphData]);
 
   const displayGraphData = useMemo(() => {
-    if (!filteredGraphData) {
-      return null;
-    }
-    if (!selectedRootFrame) {
-      return filteredGraphData;
-    }
+    if (!filteredGraphData) return null;
+    if (!selectedRootFrame) return filteredGraphData;
     const selected = filteredGraphData.children?.find(
       (child) => child.name === selectedRootFrame
     );
@@ -457,37 +322,31 @@ function App() {
   }, [filteredGraphData, selectedRootFrame]);
 
   useEffect(() => {
-    if (!selectedRootFrame) {
-      return;
-    }
-    const available = new Set(
-      rootFrameOptions.map((option) => option.value)
-    );
+    if (!selectedRootFrame) return;
+    const available = new Set(rootFrameOptions.map((o) => o.value));
     if (!available.has(selectedRootFrame)) {
       setSelectedRootFrame("");
     }
   }, [rootFrameOptions, selectedRootFrame]);
 
   const sampleBins = useMemo<SampleBin[]>(() => {
-    if (sampleCounts.length === 0) {
-      return [];
-    }
-    const centers = sampleCounts.map((point) => new Date(point.time).getTime());
+    if (sampleCounts.length === 0) return [];
+    const centers = sampleCounts.map((pt) => new Date(pt.time).getTime());
     if (centers.length === 1) {
-      const center = centers[0];
-      const intervalMs = 60 * 1000;
+      const c = centers[0];
+      const interval = 60_000;
       return [
         {
-          startTs: center - intervalMs / 2,
-          endTs: center + intervalMs / 2,
-          centerTs: center,
+          startTs: c - interval / 2,
+          endTs: c + interval / 2,
+          centerTs: c,
           value: sampleCounts[0].samples
         }
       ];
     }
     const diffs = centers
       .slice(1)
-      .map((value, index) => Math.max(1, value - centers[index]))
+      .map((v, i) => Math.max(1, v - centers[i]))
       .sort((a, b) => a - b);
     const mid = Math.floor(diffs.length / 2);
     const baseIntervalMs =
@@ -514,135 +373,35 @@ function App() {
         setEnabledRuntimes([...enabledRuntimes, runtime]);
         return;
       }
-      setEnabledRuntimes(allRuntimeKeys);
+      const remaining = enabledRuntimes.filter((r) => r !== runtime);
+      setEnabledRuntimes(remaining.length > 0 ? remaining : allRuntimeKeys);
     },
     [enabledRuntimes]
   );
 
-  // Returns fresh [start, end] for relative ranges, stored values for custom/absolute.
-  // Call this at the moment of any data fetch so relative ranges always slide to now.
-  const getEffectiveTimes = useCallback((): [string, string] => {
-    if (timeRange !== "custom") {
-      const now = new Date();
-      return [
-        formatDateTimeLocal(new Date(now.getTime() - parseRangeToMs(timeRange))),
-        formatDateTimeLocal(now),
-      ];
-    }
-    return [appliedStartTime, appliedEndTime];
-  }, [timeRange, appliedStartTime, appliedEndTime]);
-
-  const downloadBlob = useCallback((blob: Blob, filename: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  const handleHideFrame = useCallback((frameName: string) => {
+    setHiddenFrames((prev) =>
+      prev.includes(frameName) ? prev : [...prev, frameName]
+    );
   }, []);
 
-  const getSvgElement = useCallback((): SVGSVGElement | null => {
-    const container = document.getElementById("flamegraph");
-    return container?.querySelector("svg") ?? null;
+  const handlePinFunction = useCallback((frameName: string) => {
+    setPinnedFunction(frameName);
+    setGraphView("function");
   }, []);
 
-  const exportFilename = useCallback(
-    (ext: string) => {
-      const [start] = getEffectiveTimes();
-      const ts = start.replace(/[:\s]/g, "-").replace(/[^a-zA-Z0-9\-_]/g, "");
-      const svc = selectedService || "flamegraph";
-      return `${svc}_${ts}.${ext}`;
-    },
-    [getEffectiveTimes, selectedService]
-  );
-
-  const handleExportPng = useCallback(() => {
-    const svg = getSvgElement();
-    if (!svg) return;
-    const clone = svg.cloneNode(true) as SVGSVGElement;
-    const { width, height } = svg.getBoundingClientRect();
-    clone.setAttribute("width", String(width));
-    clone.setAttribute("height", String(height));
-    const styleProps = ["fill", "stroke", "stroke-width", "font-size", "font-family", "opacity", "rx", "ry"];
-    const originals = svg.querySelectorAll("*");
-    const clones = clone.querySelectorAll("*");
-    for (let i = 0; i < originals.length; i++) {
-      const cs = window.getComputedStyle(originals[i]);
-      const el = clones[i] as SVGElement | HTMLElement;
-      for (const prop of styleProps) {
-        const val = cs.getPropertyValue(prop);
-        if (val) el.style.setProperty(prop, val);
-      }
-    }
-    const serializer = new XMLSerializer();
-    const svgString = serializer.serializeToString(clone);
-    const dataUrl = "data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(svgString)));
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
-      const scale = 2;
-      canvas.width = width * scale;
-      canvas.height = height * scale;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.scale(scale, scale);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
-      canvas.toBlob((pngBlob) => {
-        if (pngBlob) downloadBlob(pngBlob, exportFilename("png"));
-      }, "image/png");
-    };
-    img.src = dataUrl;
-  }, [getSvgElement, downloadBlob, exportFilename]);
-
-  const handleExportSvg = useCallback(() => {
-    const [start, end] = getEffectiveTimes();
-    const url = new URL(API.flamegraph, window.location.origin);
-    url.searchParams.set("service", selectedService);
-    url.searchParams.set("start_datetime", formatForApi(start));
-    url.searchParams.set("end_datetime", formatForApi(end));
-    url.searchParams.set("stacks_num", String(stacksNum));
-    applyFiltersToUrl(url);
-    url.searchParams.set("format", "svg");
-    const a = document.createElement("a");
-    a.href = url.toString();
-    a.download = exportFilename("svg");
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  }, [getEffectiveTimes, selectedService, applyFiltersToUrl, exportFilename, stacksNum]);
-
-  const handleExportCollapsed = useCallback(() => {
-    const [start, end] = getEffectiveTimes();
-    const url = new URL(API.flamegraph, window.location.origin);
-    url.searchParams.set("service", selectedService);
-    url.searchParams.set("start_datetime", formatForApi(start));
-    url.searchParams.set("end_datetime", formatForApi(end));
-    url.searchParams.set("stacks_num", String(stacksNum));
-    applyFiltersToUrl(url);
-    url.searchParams.set("format", "collapsed_file");
-    const a = document.createElement("a");
-    a.href = url.toString();
-    a.download = exportFilename("collapsed");
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  }, [getEffectiveTimes, selectedService, applyFiltersToUrl, exportFilename, stacksNum]);
+  const handleUnpinFunction = useCallback(() => {
+    setPinnedFunction("");
+    setGraphView((prev) => (prev === "function" ? "samples" : prev));
+  }, []);
 
   const applyTimeSelection = useCallback(
     (nextStart?: string, nextEnd?: string, nextRange?: string) => {
       const computedStart = nextStart ?? startTime;
       const computedEnd = nextEnd ?? endTime;
       const computedRange = nextRange ?? "custom";
-      if (nextStart) {
-        setStartTime(nextStart);
-      }
-      if (nextEnd) {
-        setEndTime(nextEnd);
-      }
+      if (nextStart) setStartTime(nextStart);
+      if (nextEnd) setEndTime(nextEnd);
       setTimeRange(computedRange);
       setAppliedStartTime(computedStart);
       setAppliedEndTime(computedEnd);
@@ -652,185 +411,217 @@ function App() {
     [startTime, endTime]
   );
 
-  useEffect(() => {
-    const [start, end] = getEffectiveTimes();
-    loadServices(start, end);
-  }, [loadServices, appliedStartTime, appliedEndTime, getEffectiveTimes]);
+  const handleExportPng = useCallback(
+    (canvasHandle: FlamegraphCanvasHandle | null) => {
+      const [start] = getEffectiveTimes();
+      canvasHandle?.exportPng(
+        buildExportFilename(selectedService, start, "png")
+      );
+    },
+    [getEffectiveTimes, selectedService]
+  );
 
-  useEffect(() => {
-    if (!selectedService && serviceOptions.length > 0) {
-      setSelectedService(serviceOptions[0].value);
-    }
-  }, [
-    selectedService,
-    serviceOptions,
-    appliedStartTime,
-    appliedEndTime
-  ]);
-
-  useEffect(() => {
-    if (!selectedService) {
-      return;
-    }
+  const handleExportSvg = useCallback(() => {
     const [start, end] = getEffectiveTimes();
-    loadFlamegraph(selectedService, start, end);
-    loadFilterOptions(selectedService, start, end);
-    loadSampleCounts(selectedService, start, end);
-    loadSummaryStats(selectedService, start, end);
-    if (graphView !== "samples") {
-      loadMetricsGraph(selectedService, start, end);
-    }
+    triggerBackendDownload(
+      {
+        service: selectedService,
+        profileType,
+        start,
+        end,
+        stacksNum,
+        filters: selectedFilters
+      },
+      "svg",
+      buildExportFilename(selectedService, start, "svg")
+    );
   }, [
-    selectedFilters,
-    selectedService,
-    appliedStartTime,
-    appliedEndTime,
-    graphView,
     getEffectiveTimes,
-    loadFlamegraph,
-    loadFilterOptions,
-    loadSampleCounts,
-    loadSummaryStats,
-    loadMetricsGraph
+    selectedService,
+    profileType,
+    stacksNum,
+    selectedFilters
   ]);
 
-  useEffect(() => {
-    if (!displayGraphData) {
-      return;
-    }
-    renderFlamegraph(displayGraphData);
-
-    let raf = 0;
-    const handleResize = () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        if (displayGraphData) {
-          renderFlamegraph(displayGraphData);
-        }
-      });
-    };
-    window.addEventListener("resize", handleResize);
-    return () => {
-      window.removeEventListener("resize", handleResize);
-      cancelAnimationFrame(raf);
-    };
-  }, [displayGraphData]);
-
+  const handleExportCollapsed = useCallback(() => {
+    const [start, end] = getEffectiveTimes();
+    triggerBackendDownload(
+      {
+        service: selectedService,
+        profileType,
+        start,
+        end,
+        stacksNum,
+        filters: selectedFilters
+      },
+      "collapsed_file",
+      buildExportFilename(selectedService, start, "collapsed")
+    );
+  }, [
+    getEffectiveTimes,
+    selectedService,
+    profileType,
+    stacksNum,
+    selectedFilters
+  ]);
 
   return (
     <div className="shell">
-      <Sidebar stacksNum={stacksNum} onStacksNumChange={handleStacksNumChange} />
+      <Sidebar
+        activePage={activePage}
+        onPageChange={setActivePage}
+        stacksNum={stacksNum}
+        onStacksNumChange={handleStacksNumChange}
+      />
 
       <main className="main">
-        <TopBar
-          loadingServices={loadingServices}
-          loadingGraph={loadingGraph}
-          loadingFilters={loadingFilters}
-          serviceOptions={serviceOptions}
-          selectedService={selectedService}
-          filterOptions={filterOptions}
-          selectedFilters={selectedFilters}
-          onFiltersChange={setSelectedFilters}
-          onResetFilters={() => setSelectedFilters([])}
-          searchValue={searchValue}
-          onSearchChange={setSearchValue}
-          onSearchReset={() => {
-            setSearchValue("");
-            applyFlamegraphSearch("");
-          }}
-          onSearchSubmit={(value) => applyFlamegraphSearch(value.trim())}
-          graphView={graphView}
-          onGraphViewChange={setGraphView}
-          rootFrameOptions={rootFrameOptions}
-          selectedRootFrame={selectedRootFrame}
-          onRootFrameChange={setSelectedRootFrame}
-          onServiceChange={(value) => {
-            setSelectedService(value);
-          }}
-          onRefreshServices={() => { const [s, e] = getEffectiveTimes(); loadServices(s, e); }}
-          onRefreshFlamegraph={() => {
-            const [s, e] = getEffectiveTimes();
-            loadFlamegraph(selectedService, s, e);
-            loadFilterOptions(selectedService, s, e);
-            loadSampleCounts(selectedService, s, e);
-            loadSummaryStats(selectedService, s, e);
-            if (graphView !== "samples") {
-              loadMetricsGraph(selectedService, s, e);
-            }
-          }}
-          timeRanges={timeRanges}
-          timeRange={timeRange}
-          timePickerOpen={timePickerOpen}
-          onToggleTimePicker={() => setTimePickerOpen((prev) => !prev)}
-          onCloseTimePicker={() => setTimePickerOpen(false)}
-          onTimeRangeChange={setTimeRange}
-          startTime={startTime}
-          endTime={endTime}
-          onStartTimeChange={(value) => {
-            setStartTime(value);
-          }}
-          onEndTimeChange={(value) => {
-            setEndTime(value);
-          }}
-          onApplyTimeSelection={applyTimeSelection}
-        />
-
-        {graphView === "samples" ? (
-          <SamplesTimeline
-            bins={sampleBins}
-            loading={loadingSamples}
-            resetKey={samplesResetKey}
-            onSelectRange={(start, end) => {
-              applyTimeSelection(formatDateTimeLocal(start), formatDateTimeLocal(end));
-              setSamplesResetKey((prev) => prev + 1);
+        {activePage === "services" ? (
+          <ServicesOverviewView
+            onOpenService={(svc, pt) => {
+              setSelectedService(svc);
+              setProfileType(pt);
+              setActivePage("profiler");
             }}
+            onCompareService={(svc, pt) => {
+              setSelectedService(svc);
+              setProfileType(pt);
+              setActivePage("compare");
+            }}
+          />
+        ) : activePage === "storage" ? (
+          <StorageStatusView />
+        ) : activePage === "compare" ? (
+          <CompareView
+            services={services}
+            defaultService={selectedService}
+            defaultProfileType={profileType}
+            stacksNum={stacksNum}
           />
         ) : (
-          <MetricsTimeline
-            points={metricsGraph}
-            loading={loadingMetrics}
-            mode={graphView}
-            resetKey={samplesResetKey}
-            onSelectRange={(start, end) => {
-              applyTimeSelection(formatDateTimeLocal(start), formatDateTimeLocal(end));
-              setSamplesResetKey((prev) => prev + 1);
-            }}
-          />
-        )}
-        <StatsBar summary={summaryStats} loading={loadingSummary} />
+          <>
+            <TopBar
+              loadingServices={loadingServices}
+              loadingGraph={loadingGraph}
+              loadingFilters={loadingFilters}
+              serviceOptions={serviceOptions}
+              selectedService={selectedService}
+              profileType={profileType}
+              availableProfileTypes={availableProfileTypes}
+              onProfileTypeChange={setProfileType}
+              filterOptions={filterOptions}
+              selectedFilters={selectedFilters}
+              onFiltersChange={setSelectedFilters}
+              onServiceChange={(value) => setSelectedService(value)}
+              onRefreshAll={refreshAll}
+              timeRanges={timeRanges}
+              timeRange={timeRange}
+              timePickerOpen={timePickerOpen}
+              onToggleTimePicker={() => setTimePickerOpen((prev) => !prev)}
+              onCloseTimePicker={() => setTimePickerOpen(false)}
+              onTimeRangeChange={setTimeRange}
+              startTime={startTime}
+              endTime={endTime}
+              onStartTimeChange={setStartTime}
+              onEndTimeChange={setEndTime}
+              onApplyTimeSelection={applyTimeSelection}
+              autoRefreshMs={autoRefreshMs}
+              onAutoRefreshChange={setAutoRefreshMs}
+            />
 
-        <section className="graph-card">
-          <div className="flamegraph-wrap">
-            <div id="flamegraph" className="flamegraph-canvas"></div>
-            {!graphData && !loadingGraph ? (
-              <div className="flamegraph-empty">
-                {loadingServices ? (
-                  <Loader size="xs" color="gray" />
-                ) : services.length === 0 ? (
-                  <>
-                    <span className="empty-icon">&#x2662;</span>
-                    <Text size="sm" c="dimmed">No profiling data yet</Text>
-                    <Text size="xs" c="dimmed">Send profiles to start exploring</Text>
-                  </>
-                ) : null}
+            <ActiveFiltersBar
+              selectedFilters={selectedFilters}
+              onRemoveFilter={(val) =>
+                setSelectedFilters((prev) => prev.filter((item) => item !== val))
+              }
+              onClearAllFilters={() => setSelectedFilters([])}
+              selectedRootFrame={selectedRootFrame}
+              onClearRootFrame={() => setSelectedRootFrame("")}
+              enabledRuntimes={enabledRuntimes}
+              onResetRuntimes={() => setEnabledRuntimes(allRuntimeKeys)}
+              hiddenFrames={hiddenFrames}
+              onRestoreHiddenFrame={(name) =>
+                setHiddenFrames((prev) => prev.filter((item) => item !== name))
+              }
+              onClearHiddenFrames={() => setHiddenFrames([])}
+            />
+
+            {error ? (
+              <div className="error-banner" role="alert">
+                <span
+                  style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+                >
+                  <AlertCircle size={16} />
+                  {error}
+                </span>
+                <button
+                  type="button"
+                  className="export-button"
+                  onClick={refreshAll}
+                >
+                  Retry
+                </button>
               </div>
             ) : null}
 
-          </div>
-          <div className="legend-row">
-            <RuntimeLegend
-              items={legendItems}
-              enabled={enabledRuntimes}
-              onToggle={toggleRuntime}
+            <StatsBar
+              summary={summaryStats}
+              loading={loadingSummary}
+              queryExecTime={graphData?.exec_time}
+              profileType={profileType}
             />
-            <ExportBar
+
+            <TimelinePanel
+              graphView={graphView}
+              onGraphViewChange={setGraphView}
+              profileType={profileType}
+              sampleBins={sampleBins}
+              loadingSamples={loadingSamples}
+              metricsPoints={metricsGraph}
+              loadingMetrics={loadingMetrics}
+              pinnedFunction={pinnedFunction}
+              functionTimeline={functionTimeline}
+              loadingFunctionTimeline={loadingFunctionTimeline}
+              onUnpinFunction={handleUnpinFunction}
+              resetKey={samplesResetKey}
+              onSelectRange={(start, end) => {
+                applyTimeSelection(
+                  formatDateTimeLocal(start),
+                  formatDateTimeLocal(end)
+                );
+                setSamplesResetKey((prev) => prev + 1);
+              }}
+            />
+
+            <ProfilerWorkspace
+              profileType={profileType}
+              displayGraphData={displayGraphData}
+              rawGraphData={graphData}
+              loadingGraph={loadingGraph}
+              loadingServices={loadingServices}
+              hasServices={services.length > 0}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
+              searchValue={searchValue}
+              onSearchChange={setSearchValue}
+              useRegex={useRegex}
+              onToggleRegex={() => setUseRegex((prev) => !prev)}
+              searchInputRef={searchInputRef}
+              inspectedFunction={inspectedFunction}
+              onInspectedFunctionChange={setInspectedFunction}
+              onHideFrame={handleHideFrame}
+              onPinFunction={handlePinFunction}
+              rootFrameOptions={rootFrameOptions}
+              selectedRootFrame={selectedRootFrame}
+              onRootFrameChange={setSelectedRootFrame}
+              enabledRuntimes={enabledRuntimes}
+              onToggleRuntime={toggleRuntime}
+              onResetRuntimes={() => setEnabledRuntimes(allRuntimeKeys)}
               onExportPng={handleExportPng}
               onExportSvg={handleExportSvg}
               onExportCollapsed={handleExportCollapsed}
-              disabled={!graphData}
             />
-          </div>
-        </section>
+          </>
+        )}
       </main>
     </div>
   );

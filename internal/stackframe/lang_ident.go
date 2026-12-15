@@ -28,6 +28,7 @@ const (
 	JavaC1          = "Java (C1)"
 	JavaInterpreted = "Java (interpreted)"
 	Python          = "Python"
+	PythonNative    = "Python (native)"
 	Cpp             = "C++"
 	Go              = "Go"
 	MayBeGo         = "Go?"
@@ -53,15 +54,19 @@ var RuntimesRegexps = []LanguageRegexp{
 	{Lang: Java, specialType: JavaC1, Regexp: regexp.MustCompile(`_\[1]$`)},
 	{Lang: Java, specialType: JavaInterpreted, Regexp: regexp.MustCompile(`_\[0]$`)},
 	{Lang: Python, Regexp: regexp.MustCompile(`_\[p]$|_\[pe]$`)},
+	{Lang: Python, specialType: PythonNative, Regexp: regexp.MustCompile(`_\[pn]$`)},
 	{Lang: Python, Regexp: regexp.MustCompile(`\.py\)$|<decorator-gen-\d+>`)},
 	{Lang: PHP, Regexp: regexp.MustCompile(`_\[php]$`)},
 	{Lang: Ruby, Regexp: regexp.MustCompile(`_\[rb]$`)},
 	{Lang: NodeJS, Regexp: regexp.MustCompile(`^LazyCompile|^InterpretedFunction`)},
-	{Lang: Rust, Regexp: regexp.MustCompile(`^_{1,2}R[a-zA-Z]|17h[0-9a-f]{16}E`)},
+	{Lang: Rust, Regexp: regexp.MustCompile(
+		`^_{1,2}R[a-zA-Z]|17h[0-9a-f]{16}E|\{closure#|\{shim:|<.+ as .+>|::h[0-9a-f]{16}$|` +
+			`(?:^|<|\s)(?:core|alloc|tokio|serde|futures|hyper|reqwest|rayon|axum|tonic|tracing|sqlx|polars|arrow|datafusion|crossbeam|mio|bytes|parking_lot)::|` +
+			`(?:^|<|\s)std::(?:rt|sys|sys_common|panicking|sync|thread|io|net|fs|os|ffi|path|env|process|time|task|future|collections|vec|boxed|slice|str|fmt|ops|iter|option|result|convert|clone|cmp|hash|mem|ptr|cell|rc|pin|alloc|backtrace|error|num|primitive|ascii|char|string::String)(?:::|$)`,
+	)},
 	{Lang: Cpp, Regexp: regexp.MustCompile(`::`)},
 	{Lang: Kernel, Regexp: regexp.MustCompile(`_\[k]$`)},
 	{Lang: Net, Regexp: regexp.MustCompile(`_\[net]$`)},
-	{Lang: Other, Regexp: regexp.MustCompile(`_\[pn]$`)},
 	{Lang: Other, Regexp: regexp.MustCompile(`\[.+\.so]`)},
 	{Lang: Go, Regexp: regexp.MustCompile(`\w\.(?:\w|\()`), ControlRegexp: regexp.MustCompile(`^runtime(\.|/).+`)},
 	{Lang: Other, specialType: Appid, Regexp: regexp.MustCompile(`^appid:`)},

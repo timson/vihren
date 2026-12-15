@@ -1,255 +1,267 @@
-import { bisector, line, scaleLinear, scaleTime, timeFormat } from "d3";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useContainerWidth } from "../hooks/useContainerWidth";
+import { formatAxisTime, formatFullDateTime } from "../lib/time";
 import ChartTooltip from "./chartTooltip";
 import type { MetricsSummary } from "../types";
+
+export const PSI_SERIES = [
+  { key: "psi.cpu.some", label: "CPU some", color: "#6366f1" },
+  { key: "psi.io.some", label: "I/O some", color: "#f59e0b" },
+  { key: "psi.io.full", label: "I/O full", color: "#ef4444" },
+  { key: "psi.memory.some", label: "Mem some", color: "#10b981" },
+  { key: "psi.memory.full", label: "Mem full", color: "#a855f7" }
+] as const;
 
 type MetricsTimelineProps = {
   points: MetricsSummary[];
   loading: boolean;
-  mode: "cpu" | "memory";
+  mode: "cpu" | "memory" | "psi";
+  expanded: boolean;
   onSelectRange: (start: Date, end: Date) => void;
   resetKey: number;
 };
 
-const plotHeightCollapsed = 44;
-const plotHeightExpanded = 120;
-const axisHeight = 26;
+const axisHeight = 24;
 const chartPadding = 8;
-const yAxisWidth = 36;
-const minLabelPx = 64;
-const gridLineCount = 4;
+const yAxisWidth = 42;
+const minLabelPx = 76;
+
+type SeriesPoint = {
+  ts: number;
+  time: Date;
+  avg: number;
+  max: number;
+  ext?: Record<string, number>;
+};
 
 function MetricsTimeline({
   points,
   loading,
   mode,
+  expanded,
   onSelectRange,
   resetKey
 }: MetricsTimelineProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const [width, setWidth] = useState(0);
+  const width = useContainerWidth(containerRef);
+  const plotHeight = expanded ? 132 : 56;
+  const leftPadding = expanded ? yAxisWidth : 0;
+
   const [selection, setSelection] = useState<{
-    start: Date;
-    end: Date;
+    startTs: number;
+    endTs: number;
     active: boolean;
   } | null>(null);
-  const [expanded, setExpanded] = useState(false);
-  const plotHeight = expanded ? plotHeightExpanded : plotHeightCollapsed;
+
   const [hovered, setHovered] = useState<{
     x: number;
     y: number;
-    value: number;
-    time: Date;
+    point: SeriesPoint;
   } | null>(null);
-  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    let raf = 0;
-    const observer = new ResizeObserver((entries) => {
-      if (raf) {
-        cancelAnimationFrame(raf);
-      }
-      raf = requestAnimationFrame(() => {
-        const nextWidth = entries[0]?.contentRect?.width ?? 0;
-        setWidth(nextWidth);
-      });
-    });
-    observer.observe(el);
-    return () => {
-      if (raf) {
-        cancelAnimationFrame(raf);
-      }
-      observer.disconnect();
-    };
-  }, []);
 
   useEffect(() => {
     setSelection(null);
   }, [resetKey]);
 
-  const leftPadding = expanded ? yAxisWidth : 0;
-  const innerWidth = useMemo(
-    () => Math.max(0, width - chartPadding * 2 - leftPadding),
-    [width, leftPadding]
-  );
+  const innerWidth = Math.max(0, width - chartPadding * 2 - leftPadding);
 
-  const series = useMemo(() => {
-    return points
-      .filter((point) => point.time)
-      .map((point) => ({
-        time: new Date(point.time as string),
-        value: mode === "cpu" ? point.avg_cpu : point.avg_memory
-      }));
+  const series = useMemo<SeriesPoint[]>(() => {
+    const mapped = points
+      .filter((p) => Boolean(p.time))
+      .map((p) => {
+        const d = new Date(p.time as string);
+        return {
+          ts: d.getTime(),
+          time: d,
+          avg: mode === "cpu" ? p.avg_cpu : p.avg_memory,
+          max: mode === "cpu" ? p.max_cpu : p.max_memory,
+          ext: p.ext_metrics
+        };
+      });
+
+    if (mode === "psi") {
+      return mapped.filter(
+        (p) => p.ext && Object.keys(p.ext).length > 0
+      );
+    }
+    return mapped;
   }, [points, mode]);
 
-  const timeExtent = useMemo(() => {
-    if (series.length === 0) {
-      const now = new Date();
-      return [now, now] as [Date, Date];
-    }
-    return [
-      series[0].time,
-      series[series.length - 1].time
-    ] as [Date, Date];
+  const [minTs, maxTs] = useMemo(() => {
+    if (series.length === 0) return [0, 1];
+    const first = series[0].ts;
+    const last = series[series.length - 1].ts;
+    return first === last ? [first - 30000, last + 30000] : [first, last];
   }, [series]);
 
-  const xScale = useMemo(() => {
-    return scaleTime().domain(timeExtent).range([0, innerWidth]);
-  }, [timeExtent, innerWidth]);
-
-  const yScale = useMemo(() => {
-    if (series.length === 0) {
-      return scaleLinear().domain([0, 1]).range([plotHeight, 0]);
+  const [minY, maxY] = useMemo(() => {
+    if (series.length === 0) return [0, 100];
+    if (mode === "psi") {
+      let hi = 0;
+      for (const p of series) {
+        if (!p.ext) continue;
+        for (const s of PSI_SERIES) {
+          const val = p.ext[s.key];
+          if (typeof val === "number" && val > hi) hi = val;
+        }
+      }
+      const ceil = hi <= 1 ? 2 : Math.min(100, hi * 1.15);
+      return [0, ceil];
     }
-    const minValue = series.reduce(
-      (min, point) => (point.value < min ? point.value : min),
-      series[0].value
-    );
-    const maxValue = series.reduce(
-      (max, point) => (point.value > max ? point.value : max),
-      series[0].value
-    );
-    const span = Math.max(1, maxValue - minValue);
-    const padding = span * 0.08;
-    return scaleLinear()
-      .domain([minValue - padding, maxValue + padding])
-      .range([plotHeight, 0]);
-  }, [series, plotHeight]);
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const p of series) {
+      if (p.avg < lo) lo = p.avg;
+      if (p.max > hi) hi = p.max;
+      if (p.avg > hi) hi = p.avg;
+    }
+    const span = Math.max(2, hi - lo);
+    const pad = span * 0.12;
+    return [Math.max(0, lo - pad), Math.min(100, hi + pad)];
+  }, [series, mode]);
+
+  const xOf = (ts: number) =>
+    innerWidth <= 0 ? 0 : ((ts - minTs) / (maxTs - minTs)) * innerWidth;
+
+  const yOf = (val: number) => {
+    const span = Math.max(0.1, maxY - minY);
+    return plotHeight - ((val - minY) / span) * (plotHeight - 4) - 2;
+  };
 
   const yGridLines = useMemo(() => {
-    const [min, max] = yScale.domain();
+    const count = expanded ? 4 : 2;
     const lines = [];
-    for (let i = 1; i < gridLineCount; i++) {
-      const value = min + ((max - min) * i) / gridLineCount;
-      lines.push({ y: yScale(value), label: `${value.toFixed(0)}%` });
+    for (let i = 0; i <= count; i++) {
+      const value = minY + ((maxY - minY) * i) / count;
+      const label =
+        mode === "psi" && maxY < 10
+          ? `${value.toFixed(1)}%`
+          : `${value.toFixed(0)}%`;
+      lines.push({ y: yOf(value), label });
     }
     return lines;
-  }, [yScale]);
-
-  const formatTime = useMemo(() => timeFormat("%H:%M"), []);
-  const formatFull = useMemo(() => timeFormat("%b %d, %Y %H:%M"), []);
+  }, [minY, maxY, expanded, plotHeight, mode]);
 
   const ticks = useMemo(() => {
-    if (series.length === 0 || innerWidth === 0) {
-      return [];
-    }
+    if (series.length === 0 || innerWidth === 0) return [];
     const maxLabels = Math.max(1, Math.floor(innerWidth / minLabelPx));
     const step = Math.max(1, Math.ceil(series.length / maxLabels));
     return series.filter((_, index) => index % step === 0);
   }, [series, innerWidth]);
 
-  const path = useMemo(() => {
-    if (series.length === 0) {
-      return "";
+  const { avgLinePath, avgAreaPath, maxLinePath, psiPaths } = useMemo(() => {
+    if (series.length === 0 || innerWidth <= 0) {
+      return {
+        avgLinePath: "",
+        avgAreaPath: "",
+        maxLinePath: "",
+        psiPaths: [] as { key: string; color: string; d: string }[]
+      };
     }
-    const builder = line<{ time: Date; value: number }>()
-      .x((d) => xScale(d.time))
-      .y((d) => yScale(d.value));
-    return builder(series) ?? "";
-  }, [series, xScale, yScale]);
 
-  const getTimeFromClientX = (clientX: number) => {
-    if (!svgRef.current) {
-      return timeExtent[0];
+    if (mode === "psi") {
+      const paths = PSI_SERIES.map((s) => {
+        const coords: string[] = [];
+        for (const p of series) {
+          const v = p.ext?.[s.key];
+          if (typeof v === "number") {
+            coords.push(`${xOf(p.ts).toFixed(1)},${yOf(v).toFixed(1)}`);
+          }
+        }
+        return {
+          key: s.key,
+          color: s.color,
+          d: coords.length > 0 ? `M${coords.join(" L")}` : ""
+        };
+      }).filter((p) => Boolean(p.d));
+
+      return {
+        avgLinePath: "",
+        avgAreaPath: "",
+        maxLinePath: "",
+        psiPaths: paths
+      };
     }
+
+    const avgCoords = series.map(
+      (p) => `${xOf(p.ts).toFixed(1)},${yOf(p.avg).toFixed(1)}`
+    );
+    const maxCoords = series.map(
+      (p) => `${xOf(p.ts).toFixed(1)},${yOf(p.max).toFixed(1)}`
+    );
+    const avgLine = `M${avgCoords.join(" L")}`;
+    const firstX = xOf(series[0].ts).toFixed(1);
+    const lastX = xOf(series[series.length - 1].ts).toFixed(1);
+    const avgArea = `${avgLine} L${lastX},${plotHeight} L${firstX},${plotHeight} Z`;
+    const maxLine = `M${maxCoords.join(" L")}`;
+    return {
+      avgLinePath: avgLine,
+      avgAreaPath: avgArea,
+      maxLinePath: maxLine,
+      psiPaths: [] as { key: string; color: string; d: string }[]
+    };
+  }, [series, innerWidth, minTs, maxTs, minY, maxY, plotHeight, mode]);
+
+  const getTsFromClientX = (clientX: number) => {
+    if (!svgRef.current || innerWidth <= 0) return minTs;
     const rect = svgRef.current.getBoundingClientRect();
-    const x = clientX - rect.left - chartPadding;
+    const x = clientX - rect.left - chartPadding - leftPadding;
     const clamped = Math.max(0, Math.min(innerWidth, x));
-    return xScale.invert(clamped);
+    return minTs + (clamped / innerWidth) * (maxTs - minTs);
   };
 
-  const startSelection = (clientX: number) => {
-    clearHoverTimer();
-    setHovered(null);
-    const time = getTimeFromClientX(clientX);
-    setSelection({ start: time, end: time, active: true });
-  };
-
-  const updateSelection = (clientX: number) => {
-    setSelection((prev) => {
-      if (!prev || !prev.active) {
-        return prev;
-      }
-      const time = getTimeFromClientX(clientX);
-      return { ...prev, end: time };
-    });
-  };
-
-  const clearHoverTimer = () => {
-    if (hoverTimerRef.current) {
-      clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
+  const findNearestPoint = (ts: number): SeriesPoint | null => {
+    if (series.length === 0) return null;
+    let lo = 0;
+    let hi = series.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (series[mid].ts < ts) lo = mid + 1;
+      else hi = mid;
     }
-  };
-
-  const updateHover = (clientX: number, clientY: number) => {
-    if (!svgRef.current || series.length === 0) {
-      clearHoverTimer();
-      setHovered(null);
-      return;
-    }
-    const rect = svgRef.current.getBoundingClientRect();
-    const x = clientX - rect.left - chartPadding;
-    const clamped = Math.max(0, Math.min(innerWidth, x));
-    const time = xScale.invert(clamped);
-    const index = bisector((d: { time: Date }) => d.time).left(series, time);
-    const prev = series[Math.max(0, index - 1)];
-    const next = series[Math.min(series.length - 1, index)];
-    const target =
-      !prev || !next
-        ? prev ?? next
-        : time.getTime() - prev.time.getTime() <= next.time.getTime() - time.getTime()
-          ? prev
-          : next;
-    if (!target) {
-      clearHoverTimer();
-      setHovered(null);
-      return;
-    }
-    clearHoverTimer();
-    hoverTimerRef.current = setTimeout(() => {
-      setHovered({
-        x: chartPadding + xScale(target.time),
-        y: Math.min(plotHeight, Math.max(0, clientY - rect.top)),
-        value: target.value,
-        time: target.time
-      });
-    }, 1000);
+    const prev = series[Math.max(0, lo - 1)];
+    const cur = series[lo];
+    return Math.abs(prev.ts - ts) <= Math.abs(cur.ts - ts) ? prev : cur;
   };
 
   const finishSelection = () => {
     setSelection((prev) => {
-      if (!prev || !prev.active) {
-        return prev;
+      if (!prev || !prev.active) return prev;
+      const start = Math.min(prev.startTs, prev.endTs);
+      const end = Math.max(prev.startTs, prev.endTs);
+      if (end - start > 1000) {
+        onSelectRange(new Date(start), new Date(end));
       }
-      const start = prev.start < prev.end ? prev.start : prev.end;
-      const end = prev.start < prev.end ? prev.end : prev.start;
-      onSelectRange(start, end);
       return { ...prev, active: false };
     });
   };
 
-  const selectionBounds = useMemo(() => {
-    if (!selection) {
-      return null;
+  const spanMs = maxTs - minTs;
+
+  const tooltipLines = useMemo(() => {
+    if (!hovered) return [];
+    if (mode === "psi") {
+      const lines: string[] = ["Linux PSI Pressure"];
+      for (const s of PSI_SERIES) {
+        const val = hovered.point.ext?.[s.key];
+        if (typeof val === "number") {
+          lines.push(`${s.label}: ${val.toFixed(2)}%`);
+        }
+      }
+      lines.push(formatFullDateTime(hovered.point.time));
+      return lines;
     }
-    const start = selection.start < selection.end ? selection.start : selection.end;
-    const end = selection.start < selection.end ? selection.end : selection.start;
-    return {
-      startX: xScale(start),
-      endX: xScale(end)
-    };
-  }, [selection, xScale]);
+    return [
+      `${mode === "cpu" ? "CPU" : "Memory"}: ${hovered.point.avg.toFixed(1)}% avg · ${hovered.point.max.toFixed(1)}% max`,
+      formatFullDateTime(hovered.point.time)
+    ];
+  }, [hovered, mode]);
 
   return (
-    <div className="metrics-timeline" ref={containerRef}>
+    <div className="timeline-chart-wrap" ref={containerRef}>
       <svg
-        className="samples-svg"
+        className="timeline-svg"
         width="100%"
         height={plotHeight + axisHeight}
         role="img"
@@ -269,7 +281,7 @@ function MetricsTimeline({
               {expanded ? (
                 <text
                   className="metrics-y-label"
-                  x={-4}
+                  x={-6}
                   y={gl.y}
                   textAnchor="end"
                   dominantBaseline="middle"
@@ -279,50 +291,112 @@ function MetricsTimeline({
               ) : null}
             </g>
           ))}
-          {path ? (
-            <path className="metrics-line" d={path} fill="none" />
-          ) : null}
-          {series.map((point, index) => (
-            <g key={`${point.time.toISOString()}-${index}`}>
-              <circle
-                className="metrics-point"
-                cx={xScale(point.time)}
-                cy={yScale(point.value)}
-                r={2}
+
+          {mode === "psi" ? (
+            psiPaths.map((p) => (
+              <path
+                key={p.key}
+                d={p.d}
+                fill="none"
+                stroke={p.color}
+                strokeWidth={1.8}
+                strokeLinejoin="round"
+                strokeLinecap="round"
               />
-            </g>
-          ))}
+            ))
+          ) : (
+            <>
+              {avgAreaPath ? (
+                <path className="metrics-area" d={avgAreaPath} />
+              ) : null}
+              {maxLinePath ? (
+                <path className="metrics-peak-line" d={maxLinePath} fill="none" />
+              ) : null}
+              {avgLinePath ? (
+                <path className="metrics-line" d={avgLinePath} fill="none" />
+              ) : null}
+            </>
+          )}
+
+          {hovered ? (
+            <>
+              <line
+                className="metrics-crosshair"
+                x1={xOf(hovered.point.ts)}
+                x2={xOf(hovered.point.ts)}
+                y1={0}
+                y2={plotHeight}
+              />
+              {mode === "psi" ? (
+                PSI_SERIES.map((s) => {
+                  const val = hovered.point.ext?.[s.key];
+                  if (typeof val !== "number") return null;
+                  return (
+                    <circle
+                      key={s.key}
+                      cx={xOf(hovered.point.ts)}
+                      cy={yOf(val)}
+                      r={3}
+                      fill={s.color}
+                      stroke="var(--bg-surface)"
+                      strokeWidth={1.2}
+                    />
+                  );
+                })
+              ) : (
+                <>
+                  <circle
+                    cx={xOf(hovered.point.ts)}
+                    cy={yOf(hovered.point.avg)}
+                    r={3.5}
+                    fill="var(--accent)"
+                    stroke="var(--bg-surface)"
+                    strokeWidth={1.5}
+                  />
+                  <circle
+                    cx={xOf(hovered.point.ts)}
+                    cy={yOf(hovered.point.max)}
+                    r={2.5}
+                    fill="var(--accent-peak)"
+                  />
+                </>
+              )}
+            </>
+          ) : null}
+
           {ticks.map((point, index) => (
-            <g key={`${point.time.toISOString()}-${index}`}>
+            <g key={`${point.ts}-${index}`}>
               <line
                 className="samples-tick-mark"
-                x1={xScale(point.time)}
-                x2={xScale(point.time)}
+                x1={xOf(point.ts)}
+                x2={xOf(point.ts)}
                 y1={plotHeight}
-                y2={plotHeight + 8}
+                y2={plotHeight + 5}
               />
               <text
                 className="samples-tick-label"
-                x={xScale(point.time)}
-                y={plotHeight + axisHeight / 2 + 2}
+                x={xOf(point.ts)}
+                y={plotHeight + 16}
                 textAnchor="middle"
                 dominantBaseline="middle"
               >
-                {formatTime(point.time)}
+                {formatAxisTime(point.time, spanMs)}
               </text>
             </g>
           ))}
-          {selectionBounds ? (
+
+          {selection ? (
             <rect
               className="samples-selection"
-              x={Math.min(selectionBounds.startX, selectionBounds.endX)}
+              x={xOf(Math.min(selection.startTs, selection.endTs))}
               y={0}
-              width={Math.abs(selectionBounds.endX - selectionBounds.startX)}
+              width={Math.abs(xOf(selection.endTs) - xOf(selection.startTs))}
               height={plotHeight}
               rx={4}
               ry={4}
-            ></rect>
+            />
           ) : null}
+
           <rect
             className="samples-overlay"
             x={0}
@@ -330,61 +404,63 @@ function MetricsTimeline({
             width={innerWidth}
             height={plotHeight}
             onPointerDown={(event) => {
-              if (series.length === 0) {
-                return;
-              }
+              if (series.length === 0) return;
               event.currentTarget.setPointerCapture(event.pointerId);
-              startSelection(event.clientX);
+              const ts = getTsFromClientX(event.clientX);
+              setHovered(null);
+              setSelection({ startTs: ts, endTs: ts, active: true });
             }}
             onPointerMove={(event) => {
               if (selection?.active) {
-                updateSelection(event.clientX);
-              } else {
-                updateHover(event.clientX, event.clientY);
-              }
-            }}
-            onPointerUp={(event) => {
-              if (!selection?.active) {
+                const ts = getTsFromClientX(event.clientX);
+                setSelection((prev) =>
+                  prev && prev.active ? { ...prev, endTs: ts } : prev
+                );
                 return;
               }
-              event.currentTarget.releasePointerCapture(event.pointerId);
-              updateSelection(event.clientX);
+              if (series.length === 0 || !svgRef.current) return;
+              const ts = getTsFromClientX(event.clientX);
+              const nearest = findNearestPoint(ts);
+              if (!nearest) return;
+              const rect = svgRef.current.getBoundingClientRect();
+              setHovered({
+                x: chartPadding + leftPadding + xOf(nearest.ts),
+                y: Math.max(4, Math.min(plotHeight, event.clientY - rect.top)),
+                point: nearest
+              });
+            }}
+            onPointerUp={(event) => {
+              if (!selection?.active) return;
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+                event.currentTarget.releasePointerCapture(event.pointerId);
+              }
               finishSelection();
             }}
             onPointerLeave={() => {
-              clearHoverTimer();
               setHovered(null);
-              if (selection?.active) {
-                finishSelection();
-              }
             }}
           />
         </g>
       </svg>
+
       {hovered ? (
         <ChartTooltip
           x={hovered.x}
           y={hovered.y}
-          lines={[`${hovered.value.toFixed(1)}%`, formatFull(hovered.time)]}
+          containerWidth={width}
+          lines={tooltipLines}
         />
       ) : null}
-      {expanded ? (
-        <div className="metrics-legend">
-          <span className="metrics-legend-dot" />
-          {mode === "cpu" ? "CPU Usage" : "Memory Usage"}
+
+      {loading && series.length === 0 ? (
+        <div className="timeline-loading">
+          Loading {mode === "psi" ? "PSI pressure" : mode} timeline…
+        </div>
+      ) : !loading && mode === "psi" && series.length === 0 ? (
+        <div className="timeline-loading">
+          No Linux PSI metrics reported in this time range
         </div>
       ) : null}
-      {loading && series.length === 0 ? (
-        <div className="samples-loading">Loading metrics...</div>
-      ) : null}
-      <button
-        className="metrics-expand-toggle"
-        type="button"
-        aria-label={expanded ? "Collapse" : "Expand"}
-        onClick={() => setExpanded((prev) => !prev)}
-      >
-        <i className={`bi bi-chevron-${expanded ? "up" : "down"}`} aria-hidden="true"></i>
-      </button>
     </div>
   );
 }

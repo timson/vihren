@@ -1,4 +1,4 @@
-# Default values for granulate.
+# Default values for granulate / gProfiler DaemonSet.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
@@ -26,4 +26,31 @@ gprofiler:
   serviceName: SERVICE_NAME
   serviceHost: ""
   kubernetesEnabled: true
+  # Profiling mode for the primary container: "cpu" or "offcpu"
+  mode: cpu
+  # Off-CPU options (applied when mode is "offcpu")
+  offcpuMinBlockUs: 1000
+  offcpuMaxBlockUs: 0
+  offcpuState: all
+  # Additional CLI flags passed to gProfiler, e.g.:
+  # - "--perf-mode=lbr"
+  # - "--perf-inline"
+  # - "--python-pyspy-native"
+  # - "--python-pyspy-idle"
   extraArguments: []
+
+# Optional sidecar container to run continuous eBPF off-CPU profiling
+# alongside the primary CPU profiler in the same DaemonSet pod.
+offcpuSidecar:
+  enabled: false
+  minBlockUs: 1000
+  maxBlockUs: 0
+  state: all
+  extraArguments: []
+  resources:
+    limits:
+      cpu: 300m
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi

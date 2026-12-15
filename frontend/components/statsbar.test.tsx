@@ -49,4 +49,15 @@ describe("StatsBar", () => {
     const cpuValue = screen.getByText(/45\.7%/);
     expect(cpuValue).toBeDefined();
   });
+
+  it("formats Off-CPU duration when profileType is offcpu", () => {
+    render(
+      <StatsBar
+        summary={{ ...summary, samples: 5_000_000 }}
+        profileType="offcpu"
+      />
+    );
+    expect(screen.getByText("Off-CPU time")).toBeDefined();
+    expect(screen.getByText("5.00 s")).toBeDefined();
+  });
 });

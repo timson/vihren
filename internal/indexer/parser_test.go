@@ -164,6 +164,44 @@ func TestParseSampleLineZeroSamples(t *testing.T) {
 	}
 }
 
+func TestParseOffCPUHeaderAndExtMetrics(t *testing.T) {
+	p := NewParser(nil)
+	header := `{"profiling_mode":"offcpu","sampling_event":"off-cpu","sampling_mode":"offcpu","metadata":{"hostname":"node-1","agent_version":"1.58.0","profiling_mode":"offcpu","offcpu_unit":"microseconds","offcpu_min_block_us":1000,"offcpu_max_block_us":0,"offcpu_state":"all","run_arguments":{"service_name":"api","profile_api_version":"v2"}},"metrics":{"cpu_avg":12.3,"mem_avg":45.6},"ext_metrics":{"psi.cpu.some":0.42,"psi.io.some":1.15,"psi.io.full":0.30,"psi.memory.some":0.0,"psi.memory.full":0.0}}`
+	input := "#" + header + "\napp;ep_poll_[k] 5000000000\n"
+
+	parsed, err := p.ParseBytes([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseBytes error: %v", err)
+	}
+	if parsed.Info.EffectiveProfileType() != "offcpu" {
+		t.Fatalf("profile type = %q, want offcpu", parsed.Info.EffectiveProfileType())
+	}
+	if parsed.Info.SamplingEvent != "off-cpu" {
+		t.Fatalf("sampling_event = %q, want off-cpu", parsed.Info.SamplingEvent)
+	}
+	if parsed.Info.Metadata.OffcpuUnit != "microseconds" {
+		t.Fatalf("offcpu_unit = %q, want microseconds", parsed.Info.Metadata.OffcpuUnit)
+	}
+	if got := parsed.Info.ExtMetrics["psi.io.some"]; got != 1.15 {
+		t.Fatalf("psi.io.some = %v, want 1.15", got)
+	}
+	if len(parsed.Samples) != 1 || parsed.Samples[0].Samples != 5_000_000_000 {
+		t.Fatalf("unexpected samples: %+v", parsed.Samples)
+	}
+}
+
+func TestParseLegacyHeaderDefaultsToCPU(t *testing.T) {
+	p := NewParser(nil)
+	input := "#" + headerJSON("svc", "v2", false, 10, 20) + "\ncont;f1 5\n"
+	parsed, err := p.ParseBytes([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseBytes error: %v", err)
+	}
+	if parsed.Info.EffectiveProfileType() != "cpu" {
+		t.Fatalf("expected legacy header to default to cpu, got %q", parsed.Info.EffectiveProfileType())
+	}
+}
+
 func BenchmarkParseSampleLine(b *testing.B) {
 	p := NewParser(nil)
 	line := "appmeta;cont;frame1;frame2;frame3 123"

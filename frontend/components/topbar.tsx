@@ -1,21 +1,33 @@
 import {
+  Badge,
   Button,
   Checkbox,
   Menu,
   Popover,
   Select,
-  TextInput
+  TextInput,
+  Tooltip
 } from "@mantine/core";
+import {
+  Check,
+  Clock,
+  Cpu,
+  Filter,
+  HardDrive,
+  Layers,
+  Link2,
+  RefreshCw,
+  Timer
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import TimePicker from "./timepicker";
-import SearchBar from "./searchbar";
-import type { TimeRangeOption } from "../types";
-
-type FilterGroup = {
-  group: string;
-  lookupFor: string;
-  items: { value: string; label: string }[];
-};
+import { getProfileTypeLabel } from "../lib/format";
+import type {
+  AutoRefreshInterval,
+  FilterGroup,
+  ProfileType,
+  TimeRangeOption
+} from "../types";
 
 export type TopBarProps = {
   loadingServices: boolean;
@@ -24,21 +36,13 @@ export type TopBarProps = {
   serviceOptions: { value: string; label: string }[];
   filterOptions: FilterGroup[];
   selectedService: string;
+  profileType: ProfileType;
+  availableProfileTypes: ProfileType[];
+  onProfileTypeChange: (value: ProfileType) => void;
   selectedFilters: string[];
   onFiltersChange: (value: string[]) => void;
-  onResetFilters: () => void;
-  searchValue: string;
-  onSearchChange: (value: string) => void;
-  onSearchReset: () => void;
-  onSearchSubmit: (value: string) => void;
-  graphView: "samples" | "cpu" | "memory";
-  onGraphViewChange: (value: "samples" | "cpu" | "memory") => void;
-  rootFrameOptions: { value: string; label: string }[];
-  selectedRootFrame: string;
-  onRootFrameChange: (value: string) => void;
   onServiceChange: (value: string) => void;
-  onRefreshServices: () => void;
-  onRefreshFlamegraph: () => void;
+  onRefreshAll: () => void;
   timeRanges: TimeRangeOption[];
   timeRange: string;
   timePickerOpen: boolean;
@@ -54,7 +58,17 @@ export type TopBarProps = {
   endTime: string;
   onStartTimeChange: (value: string) => void;
   onEndTimeChange: (value: string) => void;
+  autoRefreshMs: AutoRefreshInterval;
+  onAutoRefreshChange: (ms: AutoRefreshInterval) => void;
 };
+
+const AUTO_REFRESH_OPTIONS: { label: string; value: AutoRefreshInterval }[] = [
+  { label: "Off", value: 0 },
+  { label: "Every 15s", value: 15000 },
+  { label: "Every 30s", value: 30000 },
+  { label: "Every 1m", value: 60000 },
+  { label: "Every 5m", value: 300000 }
+];
 
 function TopBar({
   loadingServices,
@@ -62,22 +76,14 @@ function TopBar({
   loadingFilters,
   serviceOptions,
   selectedService,
+  profileType,
+  availableProfileTypes,
+  onProfileTypeChange,
   filterOptions,
   selectedFilters,
   onFiltersChange,
-  onResetFilters,
-  searchValue,
-  onSearchChange,
-  onSearchReset,
-  onSearchSubmit,
-  graphView,
-  onGraphViewChange,
-  rootFrameOptions,
-  selectedRootFrame,
-  onRootFrameChange,
   onServiceChange,
-  onRefreshServices,
-  onRefreshFlamegraph,
+  onRefreshAll,
   timeRanges,
   timeRange,
   timePickerOpen,
@@ -88,24 +94,19 @@ function TopBar({
   startTime,
   endTime,
   onStartTimeChange,
-  onEndTimeChange
+  onEndTimeChange,
+  autoRefreshMs,
+  onAutoRefreshChange
 }: TopBarProps) {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [activeEntity, setActiveEntity] = useState("");
   const [filterSearch, setFilterSearch] = useState("");
   const [draftFilters, setDraftFilters] = useState<string[]>([]);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   useEffect(() => {
-    if (filtersOpen) {
-      setDraftFilters(selectedFilters);
-    }
+    setDraftFilters(selectedFilters);
   }, [filtersOpen, selectedFilters]);
-
-  useEffect(() => {
-    if (!filtersOpen) {
-      setDraftFilters(selectedFilters);
-    }
-  }, [selectedFilters, filtersOpen]);
 
   useEffect(() => {
     if (!filterOptions.length) {
@@ -126,13 +127,9 @@ function TopBar({
   );
 
   const filteredItems = useMemo(() => {
-    if (!activeGroup) {
-      return [];
-    }
+    if (!activeGroup) return [];
     const query = filterSearch.trim().toLowerCase();
-    if (!query) {
-      return activeGroup.items;
-    }
+    if (!query) return activeGroup.items;
     return activeGroup.items.filter((item) =>
       item.label.toLowerCase().includes(query)
     );
@@ -140,61 +137,141 @@ function TopBar({
 
   const toggleFilter = (value: string, checked: boolean) => {
     if (checked) {
-      setDraftFilters((prev) => [...prev, value]);
+      setDraftFilters((prev) =>
+        prev.includes(value) ? prev : [...prev, value]
+      );
       return;
     }
     setDraftFilters((prev) => prev.filter((item) => item !== value));
   };
 
   const hasFilterChanges = useMemo(() => {
-    if (draftFilters.length !== selectedFilters.length) {
-      return true;
-    }
+    if (draftFilters.length !== selectedFilters.length) return true;
     const draftSet = new Set(draftFilters);
     return selectedFilters.some((value) => !draftSet.has(value));
   }, [draftFilters, selectedFilters]);
 
-  const filtersLabel =
-    selectedFilters.length > 0 ? `Filters (${selectedFilters.length})` : "Filters";
+  const countForGroup = (lookupFor: string) =>
+    draftFilters.filter((f) => f.startsWith(`${lookupFor}:`)).length;
+
+  const autoRefreshLabel =
+    AUTO_REFRESH_OPTIONS.find((o) => o.value === autoRefreshMs)?.label ?? "Off";
+
+  // Always offer CPU and Off-CPU (plus any additional types reported by the service)
+  // so users can easily switch or inspect off-CPU data as soon as it arrives.
+  const switcherTypes = useMemo<ProfileType[]>(() => {
+    const base: ProfileType[] = ["cpu", "offcpu"];
+    const set = new Set<ProfileType>(base);
+    for (const t of availableProfileTypes) {
+      set.add(t);
+    }
+    if (profileType) {
+      set.add(profileType);
+    }
+    return Array.from(set);
+  }, [availableProfileTypes, profileType]);
+
+  const availableSet = useMemo(
+    () => new Set(availableProfileTypes),
+    [availableProfileTypes]
+  );
+
+  const renderProfileIcon = (type: ProfileType) => {
+    if (type === "offcpu") return <Clock size={13} aria-hidden="true" />;
+    if (type === "allocation") return <HardDrive size={13} aria-hidden="true" />;
+    return <Cpu size={13} aria-hidden="true" />;
+  };
 
   return (
-    <div className="topbar">
-      <div className="topbar-row">
-        <div className="topbar-group">
+    <header className="topbar">
+      <div className="topbar-left">
+        <div className="service-select">
           <Select
+            aria-label="Select service"
             placeholder={
-              loadingServices ? "Loading services..." : "Pick a service"
+              loadingServices
+                ? "Loading services…"
+                : serviceOptions.length === 0
+                  ? "No services found"
+                  : "Select a service"
             }
+            leftSection={<Layers size={15} />}
             data={serviceOptions}
-            value={selectedService}
+            value={selectedService || null}
             searchable
+            size="sm"
             onChange={(value) => onServiceChange(value || "")}
             disabled={loadingServices || serviceOptions.length === 0}
-            w={320}
           />
-          <Popover
-            opened={filtersOpen}
-            onChange={setFiltersOpen}
-            position="bottom-start"
-            shadow="md"
-            width={520}
-          >
-            <Popover.Target>
-              <Button
-                variant="light"
-                className="icon-action ghost-button"
-                onClick={() => setFiltersOpen((prev) => !prev)}
-                disabled={
-                  loadingFilters || filterOptions.length === 0 || !selectedService
+        </div>
+
+        <div
+          className="timeline-tabs"
+          role="tablist"
+          aria-label="Profile type"
+          style={{ height: 36 }}
+        >
+          {switcherTypes.map((type) => {
+            const isActive = profileType === type;
+            const hasData = availableSet.has(type);
+            return (
+              <button
+                key={type}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                className={`timeline-tab ${isActive ? "active" : ""}`}
+                onClick={() => onProfileTypeChange(type)}
+                style={{
+                  height: 28,
+                  opacity: isActive || hasData ? 1 : 0.6
+                }}
+                title={
+                  hasData
+                    ? `View ${getProfileTypeLabel(type)} profile`
+                    : `Switch to ${getProfileTypeLabel(type)} profile (no data in current window)`
                 }
               >
-                <i className="bi bi-funnel" aria-hidden="true"></i>
-              </Button>
-            </Popover.Target>
-            <Popover.Dropdown>
-              <div className="filter-panel">
-                <div className="filter-entities">
-                  {filterOptions.map((group) => (
+                {renderProfileIcon(type)}
+                <span>{getProfileTypeLabel(type)}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <Popover
+          opened={filtersOpen}
+          onChange={setFiltersOpen}
+          position="bottom-start"
+          shadow="lg"
+          width={520}
+          radius="md"
+        >
+          <Popover.Target>
+            <button
+              type="button"
+              className={`icon-btn ${selectedFilters.length > 0 ? "active-accent" : ""}`}
+              onClick={() => setFiltersOpen((prev) => !prev)}
+              disabled={
+                loadingFilters || filterOptions.length === 0 || !selectedService
+              }
+              title="Filter by hostname, container, workload, or instance type"
+            >
+              <Filter size={14} />
+              <span>Filters</span>
+              {selectedFilters.length > 0 ? (
+                <Badge size="xs" circle variant="filled">
+                  {selectedFilters.length}
+                </Badge>
+              ) : null}
+            </button>
+          </Popover.Target>
+          <Popover.Dropdown>
+            <div className="filter-panel">
+              <div className="filter-entities">
+                {filterOptions.map((group) => {
+                  const cnt = countForGroup(group.lookupFor);
+                  return (
                     <button
                       key={group.lookupFor}
                       type="button"
@@ -206,150 +283,172 @@ function TopBar({
                         setFilterSearch("");
                       }}
                     >
-                      {group.group}
+                      <span>{group.group}</span>
+                      {cnt > 0 ? (
+                        <Badge size="xs" variant="light">
+                          {cnt}
+                        </Badge>
+                      ) : null}
                     </button>
-                  ))}
-                </div>
-                <div className="filter-values">
-                  <TextInput
-                    placeholder="Search values"
-                    value={filterSearch}
-                    onChange={(event) => setFilterSearch(event.currentTarget.value)}
-                    className="filter-search"
-                  />
-                  <div className="filter-list">
-                    {filteredItems.map((item) => {
-                      const checked = draftFilters.includes(item.value);
-                      return (
-                        <label key={item.value} className="filter-item">
-                          <Checkbox
-                            checked={checked}
-                            onChange={(event) =>
-                              toggleFilter(item.value, event.currentTarget.checked)
-                            }
-                          />
-                          <span>{item.label}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                  <div className="filter-actions">
-                    <button
-                      type="button"
-                      className="link-button filter-reset"
-                      onClick={() => setDraftFilters([])}
-                      disabled={draftFilters.length === 0}
-                    >
-                      Reset selection
-                    </button>
-                    <Button
-                      size="xs"
-                      className="filter-apply"
-                      onClick={() => {
-                        onFiltersChange(draftFilters);
-                        setFiltersOpen(false);
+                  );
+                })}
+              </div>
+              <div className="filter-values">
+                <TextInput
+                  placeholder={`Search ${activeGroup?.group.toLowerCase() ?? "values"}…`}
+                  size="xs"
+                  value={filterSearch}
+                  onChange={(event) => setFilterSearch(event.currentTarget.value)}
+                />
+                <div className="filter-list">
+                  {filteredItems.map((item) => {
+                    const checked = draftFilters.includes(item.value);
+                    return (
+                      <label key={item.value} className="filter-item">
+                        <Checkbox
+                          size="xs"
+                          checked={checked}
+                          onChange={(event) =>
+                            toggleFilter(item.value, event.currentTarget.checked)
+                          }
+                        />
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 12,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap"
+                          }}
+                          title={item.label}
+                        >
+                          {item.label}
+                        </span>
+                      </label>
+                    );
+                  })}
+                  {filteredItems.length === 0 ? (
+                    <div
+                      style={{
+                        color: "var(--text-muted)",
+                        fontSize: 12,
+                        padding: "12px 4px"
                       }}
-                      disabled={!hasFilterChanges}
                     >
-                      Apply
-                    </Button>
-                  </div>
+                      No matching values
+                    </div>
+                  ) : null}
+                </div>
+                <div className="filter-actions">
+                  <button
+                    type="button"
+                    className="search-reset"
+                    onClick={() => setDraftFilters([])}
+                    disabled={draftFilters.length === 0}
+                  >
+                    Clear selection
+                  </button>
+                  <Button
+                    size="xs"
+                    onClick={() => {
+                      onFiltersChange(draftFilters);
+                      setFiltersOpen(false);
+                    }}
+                    disabled={!hasFilterChanges}
+                  >
+                    Apply filters
+                  </Button>
                 </div>
               </div>
-            </Popover.Dropdown>
-          </Popover>
-          <Button
-            variant="light"
-            className="icon-action ghost-button"
-            onClick={onRefreshServices}
-            disabled={loadingServices}
-          >
-            <i className="bi bi-arrow-repeat" aria-hidden="true"></i>
-          </Button>
-          <span className="topbar-divider" aria-hidden="true"></span>
-          <SearchBar
-            value={searchValue}
-            onChange={onSearchChange}
-            onReset={onSearchReset}
-            onSubmit={onSearchSubmit}
-          />
-          <Select
-            placeholder="All apps"
-            data={rootFrameOptions}
-            value={selectedRootFrame}
-            searchable
-            onChange={(value) => onRootFrameChange(value || "")}
-            disabled={rootFrameOptions.length === 0}
-            w={220}
-          />
-          <Menu position="bottom-end" width={200} shadow="md">
-            <Menu.Target>
-              <Button
-                variant="light"
-                className="icon-action ghost-button"
-                aria-label="Select graph view"
-              >
-                <i className="bi bi-graph-up" aria-hidden="true"></i>
-              </Button>
-            </Menu.Target>
-            <Menu.Dropdown>
-              <Menu.Item
-                onClick={() => onGraphViewChange("samples")}
-                leftSection={
-                  graphView === "samples" ? (
-                    <i className="bi bi-check2" aria-hidden="true"></i>
-                  ) : null
-                }
-              >
-                Samples
-              </Menu.Item>
-              <Menu.Item
-                onClick={() => onGraphViewChange("cpu")}
-                leftSection={
-                  graphView === "cpu" ? (
-                    <i className="bi bi-check2" aria-hidden="true"></i>
-                  ) : null
-                }
-              >
-                CPU Utilization
-              </Menu.Item>
-              <Menu.Item
-                onClick={() => onGraphViewChange("memory")}
-                leftSection={
-                  graphView === "memory" ? (
-                    <i className="bi bi-check2" aria-hidden="true"></i>
-                  ) : null
-                }
-              >
-                Memory Utilization
-              </Menu.Item>
-            </Menu.Dropdown>
-          </Menu>
-        </div>
-        <div className="topbar-right">
-          <TimePicker
-            timeRanges={timeRanges}
-            timeRange={timeRange}
-            open={timePickerOpen}
-            onToggle={onToggleTimePicker}
-            onClose={onCloseTimePicker}
-            onTimeRangeChange={onTimeRangeChange}
-            onApply={onApplyTimeSelection}
-            startTime={startTime}
-            endTime={endTime}
-            onStartTimeChange={onStartTimeChange}
-            onEndTimeChange={onEndTimeChange}
-          />
-          <Button
-            className="icon-action"
-            onClick={onRefreshFlamegraph}
-            disabled={!selectedService || loadingGraph}
-          >
-            <i className="bi bi-arrow-clockwise" aria-hidden="true"></i>
-          </Button>
-        </div>
+            </div>
+          </Popover.Dropdown>
+        </Popover>
       </div>
-    </div>
+
+      <div className="topbar-right">
+        <TimePicker
+          timeRanges={timeRanges}
+          timeRange={timeRange}
+          open={timePickerOpen}
+          onToggle={onToggleTimePicker}
+          onClose={onCloseTimePicker}
+          onTimeRangeChange={onTimeRangeChange}
+          onApply={onApplyTimeSelection}
+          startTime={startTime}
+          endTime={endTime}
+          onStartTimeChange={onStartTimeChange}
+          onEndTimeChange={onEndTimeChange}
+        />
+
+        <Menu position="bottom-end" width={150} shadow="md">
+          <Menu.Target>
+            <Tooltip label={`Auto-refresh: ${autoRefreshLabel}`} withArrow>
+              <button
+                type="button"
+                className={`icon-btn ${autoRefreshMs > 0 ? "active-accent" : ""}`}
+                aria-label="Auto-refresh interval"
+              >
+                <Timer size={14} />
+                {autoRefreshMs > 0 ? (
+                  <span style={{ fontSize: 12 }}>
+                    {autoRefreshMs < 60000
+                      ? `${autoRefreshMs / 1000}s`
+                      : `${autoRefreshMs / 60000}m`}
+                  </span>
+                ) : null}
+              </button>
+            </Tooltip>
+          </Menu.Target>
+          <Menu.Dropdown>
+            <Menu.Label>Auto-refresh</Menu.Label>
+            {AUTO_REFRESH_OPTIONS.map((opt) => (
+              <Menu.Item
+                key={opt.value}
+                onClick={() => onAutoRefreshChange(opt.value)}
+                rightSection={
+                  autoRefreshMs === opt.value ? <Check size={14} /> : null
+                }
+              >
+                {opt.label}
+              </Menu.Item>
+            ))}
+          </Menu.Dropdown>
+        </Menu>
+
+        <Tooltip
+          label={copiedLink ? "Link copied!" : "Copy shareable deep link"}
+          withArrow
+        >
+          <button
+            type="button"
+            className={`icon-btn square ${copiedLink ? "active-accent" : ""}`}
+            onClick={() => {
+              navigator.clipboard?.writeText(window.location.href);
+              setCopiedLink(true);
+              setTimeout(() => setCopiedLink(false), 1600);
+            }}
+            aria-label="Copy shareable link"
+          >
+            {copiedLink ? <Check size={15} /> : <Link2 size={15} />}
+          </button>
+        </Tooltip>
+
+        <Tooltip label="Refresh data (r)" withArrow>
+          <button
+            type="button"
+            className="icon-btn primary square"
+            onClick={onRefreshAll}
+            disabled={loadingServices && loadingGraph}
+            aria-label="Refresh profiling data"
+          >
+            <RefreshCw
+              size={15}
+              className={loadingGraph || loadingServices ? "spin" : ""}
+            />
+          </button>
+        </Tooltip>
+      </div>
+    </header>
   );
 }
 

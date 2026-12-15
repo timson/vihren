@@ -98,4 +98,25 @@ describe("TimePicker", () => {
     fireEvent.click(screen.getByText("×"));
     expect(props.onClose).toHaveBeenCalled();
   });
+
+  it("closes when Escape key is pressed", () => {
+    const props = defaultProps();
+    render(<TimePicker {...props} open={true} />);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(props.onClose).toHaveBeenCalled();
+  });
+
+  it("disables Apply and shows error when start is after end", () => {
+    const props = defaultProps();
+    render(
+      <TimePicker
+        {...props}
+        open={true}
+        startTime="2026-03-05T15:00"
+        endTime="2026-03-05T12:00"
+      />
+    );
+    expect(screen.getByText("Start time must be earlier than end time.")).toBeDefined();
+    expect(screen.getByText("Apply")).toHaveProperty("disabled", true);
+  });
 });

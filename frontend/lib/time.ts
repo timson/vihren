@@ -1,20 +1,54 @@
-export const timeRanges = [
-  { label: "15 min", value: "15m" },
-  { label: "30 min", value: "30m" },
-  { label: "1 hour", value: "1h" },
-  { label: "3 hour", value: "3h" },
-  { label: "12 hour", value: "12h" },
-  { label: "1d", value: "1d" },
-  { label: "3d", value: "3d" },
-  { label: "7d", value: "7d" }
+import type { TimeRangeOption } from "../types";
+
+export const timeRanges: TimeRangeOption[] = [
+  { label: "15 min", shortLabel: "15m", value: "15m" },
+  { label: "30 min", shortLabel: "30m", value: "30m" },
+  { label: "1 hour", shortLabel: "1h", value: "1h" },
+  { label: "3 hour", shortLabel: "3h", value: "3h" },
+  { label: "12 hour", shortLabel: "12h", value: "12h" },
+  { label: "1d", shortLabel: "1d", value: "1d" },
+  { label: "3d", shortLabel: "3d", value: "3d" },
+  { label: "7d", shortLabel: "7d", value: "7d" }
 ];
 
 const pad = (value: number) => String(value).padStart(2, "0");
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec"
+];
 
 export const formatDateTimeLocal = (date: Date) =>
   `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
     date.getDate()
   )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+
+export const formatClockTime = (date: Date) =>
+  `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+
+export const formatAxisTime = (date: Date, spanMs: number) => {
+  if (spanMs > 36 * 60 * 60 * 1000) {
+    return `${MONTHS[date.getMonth()]} ${pad(date.getDate())} ${pad(
+      date.getHours()
+    )}:${pad(date.getMinutes())}`;
+  }
+  return formatClockTime(date);
+};
+
+export const formatFullDateTime = (date: Date) =>
+  `${MONTHS[date.getMonth()]} ${pad(date.getDate())}, ${date.getFullYear()} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
 
 export const parseRangeToMs = (range: string) => {
   const match = /^(\d+)(m|h|d)$/.exec(range);
@@ -43,23 +77,19 @@ export const getInitialTimeState = (timeRangeValues: string[]) => {
   const now = new Date();
 
   if (!rangeParam && startParam && endParam) {
-    // Absolute range: restore the fixed timestamps exactly
     return { timeRange: "custom", start: startParam, end: endParam };
   }
 
-  // Relative range: always compute fresh from now
   const rangeStr =
     rangeParam && timeRangeValues.includes(rangeParam) ? rangeParam : "1h";
   const rangeMs = parseRangeToMs(rangeStr);
   return {
     timeRange: rangeStr,
     start: formatDateTimeLocal(new Date(now.getTime() - rangeMs)),
-    end: formatDateTimeLocal(now),
+    end: formatDateTimeLocal(now)
   };
 };
 
-// Syncs the current time selection to the URL without a full navigation.
-// Call after every time range change.
 export const syncTimeToUrl = (
   timeRange: string,
   start: string,
@@ -88,4 +118,14 @@ export const formatForApi = (value: string) => {
   )}T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(
     date.getUTCSeconds()
   )}`;
+};
+
+export const formatLatency = (seconds?: number) => {
+  if (seconds === undefined || !Number.isFinite(seconds)) {
+    return null;
+  }
+  if (seconds < 1) {
+    return `${Math.round(seconds * 1000)}ms`;
+  }
+  return `${seconds.toFixed(2)}s`;
 };

@@ -5,15 +5,16 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_in
 (
     Timestamp        DateTime('UTC'),
     Service          LowCardinality(String),
+    ProfileType      LowCardinality(String) DEFAULT 'cpu',
     InstanceType     LowCardinality(String),
     ContainerEnvName LowCardinality(String),
     HostName         LowCardinality(String),
     ContainerName    LowCardinality(String),
-    NumSamples       UInt32,
+    NumSamples       UInt64,
     CallStackHash    Int64,
     CallStackName    String,
     CallStackParent  Int64
-    )
+)
     ENGINE = Null();
 
 -- raw samples (local)
@@ -21,17 +22,18 @@ CREATE TABLE IF NOT EXISTS flamedb.samples
 (
     Timestamp        DateTime('UTC'),
     Service          LowCardinality(String),
+    ProfileType      LowCardinality(String) DEFAULT 'cpu',
     InstanceType     LowCardinality(String),
     ContainerEnvName LowCardinality(String),
     HostName         LowCardinality(String),
     ContainerName    LowCardinality(String),
-    NumSamples       UInt32,
+    NumSamples       UInt64,
     CallStackHash    Int64,
     CallStackParent  Int64
-    )
+)
     ENGINE = MergeTree
     PARTITION BY toYYYYMMDD(Timestamp)
-    ORDER BY (Service, InstanceType, ContainerEnvName, HostName, Timestamp)
+    ORDER BY (Service, InstanceType, ContainerEnvName, HostName, Timestamp, ProfileType)
     TTL Timestamp + INTERVAL 7 DAY;
 
 
@@ -41,6 +43,7 @@ AS
 SELECT
     Timestamp,
     Service,
+    ProfileType,
     InstanceType,
     ContainerEnvName,
     HostName,
@@ -87,8 +90,9 @@ CREATE TABLE IF NOT EXISTS flamedb.metrics
     InstanceType             LowCardinality(String),
     HostName                 LowCardinality(String),
     CPUAverageUsedPercent    Float64,
-    MemoryAverageUsedPercent Float64
-    )
+    MemoryAverageUsedPercent Float64,
+    ExtMetrics               Map(LowCardinality(String), Float64) DEFAULT map()
+)
     ENGINE = MergeTree
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, InstanceType, HostName, Timestamp)
@@ -99,13 +103,14 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1hour_all
 (
     Timestamp       DateTime('UTC'),
     Service         LowCardinality(String),
+    ProfileType     LowCardinality(String) DEFAULT 'cpu',
     CallStackHash   Int64,
     CallStackParent Int64,
     NumSamples      Int64
-    )
+)
     ENGINE = SummingMergeTree(NumSamples)
     PARTITION BY toYYYYMMDD(Timestamp)
-    ORDER BY (Service, Timestamp, CallStackHash, CallStackParent)
+    ORDER BY (Service, Timestamp, CallStackHash, CallStackParent, ProfileType)
     TTL Timestamp + INTERVAL 7 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1hour_all_mv
@@ -114,12 +119,14 @@ AS
 SELECT
     toStartOfHour(Timestamp) AS Timestamp,
     Service,
+    ProfileType,
     CallStackHash,
     CallStackParent,
-    sum(NumSamples)      AS NumSamples
+    toInt64(sum(NumSamples)) AS NumSamples
 FROM flamedb.samples
 GROUP BY
     Service,
+    ProfileType,
     CallStackHash,
     CallStackParent,
     Timestamp;
@@ -129,6 +136,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1hour
 (
     Timestamp        DateTime('UTC'),
     Service          LowCardinality(String),
+    ProfileType      LowCardinality(String) DEFAULT 'cpu',
     InstanceType     LowCardinality(String),
     ContainerEnvName LowCardinality(String),
     HostName         LowCardinality(String),
@@ -136,7 +144,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1hour
     CallStackHash    Int64,
     CallStackParent  Int64,
     NumSamples       Int64
-    )
+)
     ENGINE = SummingMergeTree(NumSamples)
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (
@@ -147,7 +155,8 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1hour
                  ContainerName,
                  Timestamp,
                  CallStackHash,
-                 CallStackParent
+                 CallStackParent,
+                 ProfileType
              )
     TTL Timestamp + INTERVAL 7 DAY;
 
@@ -157,16 +166,18 @@ AS
 SELECT
     toStartOfHour(Timestamp) AS Timestamp,
     Service,
+    ProfileType,
     ContainerEnvName,
     InstanceType,
     HostName,
     ContainerName,
     CallStackHash,
     CallStackParent,
-    sum(NumSamples)      AS NumSamples
+    toInt64(sum(NumSamples)) AS NumSamples
 FROM flamedb.samples
 GROUP BY
     Service,
+    ProfileType,
     InstanceType,
     ContainerEnvName,
     HostName,
@@ -180,13 +191,14 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1day_all
 (
     Timestamp       DateTime('UTC'),
     Service         LowCardinality(String),
+    ProfileType     LowCardinality(String) DEFAULT 'cpu',
     CallStackHash   Int64,
     CallStackParent Int64,
     NumSamples      Int64
-    )
+)
     ENGINE = SummingMergeTree(NumSamples)
     PARTITION BY toYYYYMMDD(Timestamp)
-    ORDER BY (Service, Timestamp, CallStackHash, CallStackParent)
+    ORDER BY (Service, Timestamp, CallStackHash, CallStackParent, ProfileType)
     TTL Timestamp + INTERVAL 7 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1day_all_mv
@@ -195,12 +207,14 @@ AS
 SELECT
     toStartOfDay(Timestamp) AS Timestamp,
     Service,
+    ProfileType,
     CallStackHash,
     CallStackParent,
-    sum(NumSamples)      AS NumSamples
+    toInt64(sum(NumSamples)) AS NumSamples
 FROM flamedb.samples
 GROUP BY
     Service,
+    ProfileType,
     CallStackHash,
     CallStackParent,
     Timestamp;
@@ -210,6 +224,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1day
 (
     Timestamp        DateTime('UTC'),
     Service          LowCardinality(String),
+    ProfileType      LowCardinality(String) DEFAULT 'cpu',
     InstanceType     LowCardinality(String),
     ContainerEnvName LowCardinality(String),
     HostName         LowCardinality(String),
@@ -217,7 +232,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1day
     CallStackHash    Int64,
     CallStackParent  Int64,
     NumSamples       Int64
-    )
+)
     ENGINE = SummingMergeTree(NumSamples)
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (
@@ -228,7 +243,8 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1day
                  ContainerName,
                  Timestamp,
                  CallStackHash,
-                 CallStackParent
+                 CallStackParent,
+                 ProfileType
              )
     TTL Timestamp + INTERVAL 7 DAY;
 
@@ -238,16 +254,18 @@ AS
 SELECT
     toStartOfDay(Timestamp) AS Timestamp,
     Service,
+    ProfileType,
     ContainerEnvName,
     InstanceType,
     HostName,
     ContainerName,
     CallStackHash,
     CallStackParent,
-    sum(NumSamples)      AS NumSamples
+    toInt64(sum(NumSamples)) AS NumSamples
 FROM flamedb.samples
 GROUP BY
     Service,
+    ProfileType,
     InstanceType,
     ContainerEnvName,
     HostName,
@@ -261,15 +279,16 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1min
 (
     Timestamp        DateTime('UTC'),
     Service          LowCardinality(String),
+    ProfileType      LowCardinality(String) DEFAULT 'cpu',
     InstanceType     LowCardinality(String),
     ContainerEnvName LowCardinality(String),
     HostName         LowCardinality(String),
     ContainerName    LowCardinality(String),
     NumSamples       Int64
-    )
+)
     ENGINE = SummingMergeTree(NumSamples)
     PARTITION BY toYYYYMMDD(Timestamp)
-    ORDER BY (Service, ContainerEnvName, InstanceType, ContainerName, HostName, Timestamp)
+    ORDER BY (Service, ContainerEnvName, InstanceType, ContainerName, HostName, Timestamp, ProfileType)
     TTL Timestamp + INTERVAL 7 DAY;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1min_mv
@@ -278,18 +297,19 @@ AS
 SELECT
     toStartOfMinute(Timestamp) AS Timestamp,
     Service,
+    ProfileType,
     InstanceType,
     ContainerEnvName,
     HostName,
     ContainerName,
-    sum(NumSamples) AS NumSamples
+    toInt64(sum(NumSamples)) AS NumSamples
 FROM flamedb.samples
 WHERE CallStackParent = 0
 GROUP BY
     Service,
+    ProfileType,
     InstanceType,
     ContainerEnvName,
     HostName,
     ContainerName,
     Timestamp;
-

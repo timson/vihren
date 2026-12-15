@@ -39,11 +39,25 @@ type Response[T any] struct {
 	ExecTimeResponse
 }
 
+// ProfileUnit returns the canonical sample weight unit for a profile type.
+func ProfileUnit(profileType string) string {
+	switch profileType {
+	case "offcpu":
+		return "us"
+	case "allocation":
+		return "bytes"
+	default:
+		return "samples"
+	}
+}
+
 // FlameGraphResponse is kept separate because it carries additional top-level fields.
 type FlameGraphResponse struct {
 	Name        string                     `json:"name"`
 	Value       int64                      `json:"value"`
 	Children    []flamegraph.ResponseFrame `json:"children"`
+	ProfileType string                     `json:"profile_type"`
+	Unit        string                     `json:"unit"`
 	OlapTime    float64                    `json:"olap_time"`
 	Percentiles map[string]string          `json:"percentiles"`
 	ExecTimeResponse

@@ -57,7 +57,7 @@ func (pw *ProfilesWriter) ProcessStackFrameFileCtx(ctx context.Context, task Tas
 	}
 
 	block := pw.aggregator.Aggregate(parsed, task)
-	if pw.sink != nil && len(block.Stacks) > 0 {
+	if pw.sink != nil && (len(block.Stacks) > 0 || block.Metrics != nil) {
 		entry.WithField("stacks", len(block.Stacks)).Debug("profile writer emit")
 		if err := pw.sink.WriteProfileBlock(ctx, block); err != nil {
 			return fmt.Errorf("emit profile block: %w", err)

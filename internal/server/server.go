@@ -28,6 +28,7 @@ import (
 
 	"vihren/internal/db"
 	"vihren/internal/indexer"
+	vihrenmcp "vihren/internal/mcp"
 )
 
 type Config struct {
@@ -63,8 +64,15 @@ func (s *Server) Router() *gin.Engine {
 
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowAllOrigins = true
+	corsConfig.AllowHeaders = append(corsConfig.AllowHeaders, "Mcp-Session-Id", "MCP-Protocol-Version", "Last-Event-ID")
+	corsConfig.ExposeHeaders = append(corsConfig.ExposeHeaders, "Mcp-Session-Id")
 	router.Use(cors.New(corsConfig))
-	router.Use(gzip.Gzip(gzip.DefaultCompression))
+	router.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{"/mcp"})))
+
+	if s.DB != nil {
+		mcpHandler := vihrenmcp.NewHTTPHandler(s.DB)
+		router.Any("/mcp", gin.WrapH(mcpHandler))
+	}
 
 	router.GET("/ui", func(c *gin.Context) {
 		c.Redirect(http.StatusMovedPermanently, "/ui/")
@@ -76,6 +84,7 @@ func (s *Server) Router() *gin.Engine {
 	router.GET("/api/v1/query", s.QueryMeta)
 	router.GET("/api/v1/sessions_count", s.QuerySessionsCount)
 	router.GET("/api/v1/services", s.QueryServices)
+	router.GET("/api/v1/services/overview", s.QueryServicesOverview)
 	router.GET("/api/v1/metrics/graph", s.GetMetricsGraph)
 	router.GET("/api/v1/summary", s.GetSummary)
 	router.GET("/api/v1/flamedb/status", s.GetDBStatus)

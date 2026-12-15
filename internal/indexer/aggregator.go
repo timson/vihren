@@ -53,8 +53,9 @@ func (a *Aggregator) Aggregate(profile ParsedProfile, task Task) db.ProfileBlock
 		addStack(weights, nodes, sample.RawContainer, sample.Stack, sample.Samples)
 	}
 
-	stacks := buildStackRecords(weights, nodes, task.Service, profile.Info.Metadata.CloudInfo.InstanceType, profile.Info.Metadata.Hostname, task.Timestamp)
-	metric := buildMetricRecord(task.Service, profile.Info.Metadata.CloudInfo.InstanceType, profile.Info.Metadata.Hostname, task.Timestamp, profile.Info.Metrics.CPUAvg, profile.Info.Metrics.MemoryAvg)
+	profileType := profile.Info.EffectiveProfileType()
+	stacks := buildStackRecords(weights, nodes, task.Service, profileType, profile.Info.Metadata.CloudInfo.InstanceType, profile.Info.Metadata.Hostname, task.Timestamp)
+	metric := buildMetricRecord(task.Service, profile.Info.Metadata.CloudInfo.InstanceType, profile.Info.Metadata.Hostname, task.Timestamp, profile.Info.Metrics.CPUAvg, profile.Info.Metrics.MemoryAvg, profile.Info.ExtMetrics)
 
 	return db.ProfileBlock{
 		Stacks:    stacks,
@@ -107,9 +108,12 @@ func hashFrameWithHasher(h *xxhash.XXHash64, parentHash int64, frameName string)
 func buildStackRecords(
 	weights ContainerFrameWeights,
 	nodes map[int64]FrameNode,
-	service, instanceType, hostname string,
+	service, profileType, instanceType, hostname string,
 	ts time.Time,
 ) []db.StackRecord {
+	if profileType == "" {
+		profileType = "cpu"
+	}
 	out := make([]db.StackRecord, 0, 4096)
 
 	for rawContainer, w := range weights {
@@ -122,6 +126,7 @@ func buildStackRecords(
 			out = append(out, db.StackRecord{
 				Timestamp:        ts,
 				Service:          service,
+				ProfileType:      profileType,
 				InstanceType:     instanceType,
 				ContainerEnvName: k8sName,
 				HostName:         hostname,
@@ -140,9 +145,17 @@ func buildMetricRecord(
 	service, instanceType, hostname string,
 	ts time.Time,
 	cpuAvg, memAvg float64,
+	extMetrics map[string]float64,
 ) *db.MetricRecord {
-	if cpuAvg == 0 && memAvg == 0 {
+	if cpuAvg == 0 && memAvg == 0 && len(extMetrics) == 0 {
 		return nil
+	}
+	var extCopy map[string]float64
+	if len(extMetrics) > 0 {
+		extCopy = make(map[string]float64, len(extMetrics))
+		for k, v := range extMetrics {
+			extCopy[k] = v
+		}
 	}
 	return &db.MetricRecord{
 		Timestamp:                ts,
@@ -151,5 +164,6 @@ func buildMetricRecord(
 		HostName:                 hostname,
 		CPUAverageUsedPercent:    cpuAvg,
 		MemoryAverageUsedPercent: memAvg,
+		ExtMetrics:               extCopy,
 	}
 }
