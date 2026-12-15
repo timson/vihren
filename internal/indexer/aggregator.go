@@ -117,7 +117,7 @@ func buildStackRecords(
 	out := make([]db.StackRecord, 0, 4096)
 
 	for rawContainer, w := range weights {
-		containerName, k8sName := ContainerAndK8sName(rawContainer)
+		containerName, k8sName, namespace := ContainerAndK8sName(rawContainer)
 		for hash, samples := range w {
 			node, ok := nodes[hash]
 			if !ok {
@@ -128,6 +128,7 @@ func buildStackRecords(
 				Service:          service,
 				ProfileType:      profileType,
 				InstanceType:     instanceType,
+				Namespace:        namespace,
 				ContainerEnvName: k8sName,
 				HostName:         hostname,
 				ContainerName:    containerName,

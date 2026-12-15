@@ -415,7 +415,7 @@ function CompareView({
             <MultiSelect
               aria-label="Baseline filters"
               size="xs"
-              placeholder="Optional filters (host / container / workload)…"
+              placeholder="Optional filters (namespace / workload / container / host)…"
               data={toMultiSelectData(filtersA)}
               value={sideA.filters}
               onChange={(vals) =>
@@ -503,7 +503,7 @@ function CompareView({
             <MultiSelect
               aria-label="Comparison filters"
               size="xs"
-              placeholder="Optional filters (host / container / workload)…"
+              placeholder="Optional filters (namespace / workload / container / host)…"
               data={toMultiSelectData(filtersB)}
               value={sideB.filters}
               onChange={(vals) =>

@@ -1,5 +1,6 @@
 //
 // Copyright (C) 2023 Intel Corporation
+// Copyright (C) 2026 Tim Sleptsov
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +19,8 @@ package main
 
 import (
 	"context"
+	"os/signal"
+	"syscall"
 
 	"vihren/internal/config"
 	"vihren/internal/db"
@@ -61,17 +64,38 @@ func main() {
 	}
 	idx.Start()
 
-	ctx := context.Background()
+	writerDone := make(chan error, 1)
 	go func() {
-		if err := dbClient.RunProfileWriter(ctx, profileCh); err != nil {
-			log.WithError(err).Fatal("profile writer stopped")
-		}
+		writerDone <- dbClient.RunProfileWriter(context.Background(), profileCh)
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	housekeeperDone := make(chan struct{})
+	go func() {
+		defer close(housekeeperDone)
+		dbClient.RunHousekeeper(ctx)
 	}()
 
 	srv := server.NewServer(queue, dbClient, idx)
-
-	if err = srv.Run(cfg.Server.Port); err != nil {
-		log.WithError(err).Fatal("server stopped")
+	if err = srv.RunWithContext(ctx, cfg.Server.Port); err != nil {
+		log.WithError(err).Error("server stopped with error")
 	}
 
+	// Graceful drain: wait for housekeeper -> close queue -> wait for workers -> close profileCh -> flush ClickHouse -> close DB.
+	<-housekeeperDone
+	log.Info("draining indexer queue and flushing ClickHouse buffers")
+	queue.Close()
+	if err := idx.Wait(); err != nil {
+		log.WithError(err).Warn("indexer workers exited with error")
+	}
+	close(profileCh)
+	if err := <-writerDone; err != nil {
+		log.WithError(err).Warn("profile writer exited with error")
+	}
+	if err := dbClient.Close(); err != nil {
+		log.WithError(err).Warn("chdb close error")
+	}
+	log.Info("vihren shutdown complete")
 }

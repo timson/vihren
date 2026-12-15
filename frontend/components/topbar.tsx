@@ -255,7 +255,7 @@ function TopBar({
               disabled={
                 loadingFilters || filterOptions.length === 0 || !selectedService
               }
-              title="Filter by hostname, container, workload, or instance type"
+              title="Filter by namespace, workload, container, hostname, or instance type"
             >
               <Filter size={14} />
               <span>Filters</span>

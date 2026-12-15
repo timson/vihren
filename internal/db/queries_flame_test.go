@@ -64,3 +64,45 @@ func TestMissingAncestors(t *testing.T) {
 		t.Fatalf("expected missing ancestor [1], got %v", missing)
 	}
 }
+
+func TestSanitizeInterval(t *testing.T) {
+	valid := map[string]string{
+		"1 minute":   "1 minute",
+		"5 minutes":  "5 minute",
+		"30 SECOND":  "30 second",
+		" 12 hours ": "12 hour",
+		"7 days":     "7 day",
+	}
+	for in, want := range valid {
+		got, ok := sanitizeInterval(in)
+		if !ok || got != want {
+			t.Errorf("sanitizeInterval(%q) = (%q, %v), want (%q, true)", in, got, ok, want)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"0 minute",
+		"1 minute) UNION SELECT 1--",
+		"1 minute; DROP TABLE flamedb.samples",
+		"1 year",
+		"-5 minute",
+	}
+	for _, in := range invalid {
+		if got, ok := sanitizeInterval(in); ok {
+			t.Errorf("sanitizeInterval(%q) unexpectedly succeeded with %q", in, got)
+		}
+	}
+}
+
+func TestNormalizeRawFilterExpr(t *testing.T) {
+	if got := normalizeRawFilterExpr("AND HostName = 'a' OR HostName = 'b'"); got != "(HostName = 'a' OR HostName = 'b')" {
+		t.Fatalf("unexpected normalized filter: %q", got)
+	}
+	if got := normalizeRawFilterExpr("HostName = 'a'"); got != "(HostName = 'a')" {
+		t.Fatalf("unexpected normalized filter: %q", got)
+	}
+	if got := normalizeRawFilterExpr("   "); got != "" {
+		t.Fatalf("expected empty string, got %q", got)
+	}
+}

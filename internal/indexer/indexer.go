@@ -58,3 +58,8 @@ func (i *Indexer) Start() {
 		})
 	}
 }
+
+// Wait blocks until all indexer workers have drained the queue and exited.
+func (i *Indexer) Wait() error {
+	return i.workers.Wait()
+}

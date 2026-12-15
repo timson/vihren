@@ -72,6 +72,13 @@ func parseParams[T any](params T, parser *rql.Parser, c *gin.Context) (T, string
 	return params, query, nil
 }
 
+func escapeClickHouseString(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `'`, `\'`)
+	return s
+}
+
 func buildQuery(parser *rql.Parser, rawFilterData []byte) (string, error) {
 	var query string
 	var expressions []string
@@ -87,25 +94,22 @@ func buildQuery(parser *rql.Parser, rawFilterData []byte) (string, error) {
 	for idx, expr := range expressions {
 		v := ""
 		if idx < len(args) {
-			switch args[idx].(type) {
+			switch val := args[idx].(type) {
 			case int:
-				v = strconv.Itoa(args[idx].(int))
+				v = strconv.Itoa(val)
+			case int64:
+				v = strconv.FormatInt(val, 10)
 			case string:
-				escaped := strings.ReplaceAll(args[idx].(string), "'", "''")
-				v = fmt.Sprintf(`'%s'`, escaped)
+				v = fmt.Sprintf(`'%s'`, escapeClickHouseString(val))
 			default:
 				log.WithFields(log.Fields{
-					"arg":  args[idx],
-					"type": fmt.Sprintf("%T", args[idx]),
+					"arg":  val,
+					"type": fmt.Sprintf("%T", val),
 				}).Warn("unable to cast filter arg")
-				continue
+				return "", fmt.Errorf("unsupported filter argument type %T", val)
 			}
 		}
 		query += fmt.Sprintf("%s%s", expr, v)
 	}
-	// if query is nonempty add prefix AND for using inside SQL query after time range block
-	if len(query) > 0 {
-		query = "AND " + query
-	}
-	return query, nil
+	return strings.TrimSpace(query), nil
 }

@@ -16,6 +16,7 @@ type ActiveFiltersBarProps = {
 };
 
 const keyLabels: Record<string, string> = {
+  namespace: "Namespace",
   hostname: "Host",
   container: "Container",
   workload: "Workload",

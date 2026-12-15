@@ -31,7 +31,7 @@ import (
 	"vihren/internal/indexer"
 	"vihren/internal/model/request"
 
-	_ "github.com/chdb-io/chdb-go/chdb/driver"
+	_ "github.com/chdb-io/chdb-go/v2/chdb/driver"
 )
 
 const collapsedFile1 = `#{"metadata":{"hostname":"host-1","cloud_info":{"instance_type":"m5.large"},"run_arguments":{"service_name":"web-api","profile_api_version":"v2"}},"application_metadata_enabled":false}
@@ -97,13 +97,15 @@ func TestIntegration(t *testing.T) {
 	seedLegacyDB(t, dbFile, ts)
 
 	cfg := config.ChDBConfig{
-		Filename:       dbFile,
-		WriteBatchSize: 1,
-		FlushEvery:     time.Second,
+		Filename:         dbFile,
+		WriteBatchSize:   1,
+		FlushEvery:       time.Second,
+		RetentionRawDays: 3,
+		RetentionDays:    14,
 	}
 	client, err := db.NewChDBClientWithSchema(cfg, schemaPath())
 	if err != nil {
-		t.Fatalf("NewChDBClientWithSchema (migration): %v", err)
+		t.Fatalf("NewChDBClientWithSchema (v2 reset): %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -114,17 +116,18 @@ func TestIntegration(t *testing.T) {
 	const cpuOrdersFile = `#{"profiling_mode":"cpu","metadata":{"hostname":"host-1","cloud_info":{"instance_type":"m5.large"},"run_arguments":{"service_name":"orders","profile_api_version":"v2"}},"metrics":{"cpu_avg":22.5,"mem_avg":48.0},"ext_metrics":{"psi.cpu.some":0.42,"psi.io.some":1.15,"psi.io.full":0.30,"psi.memory.some":0.0,"psi.memory.full":0.0},"application_metadata_enabled":false}
 orders-app;main;handleOrder 120
 `
-	// Exceeds math.MaxUint32 (4,294,967,295) to verify UInt64/Int64 non-overflow!
+	// Exceeds math.MaxUint32 (4,294,967,295) to verify UInt64 non-overflow!
 	const offcpuOrdersFile = `#{"profiling_mode":"offcpu","sampling_event":"off-cpu","metadata":{"hostname":"host-1","cloud_info":{"instance_type":"m5.large"},"offcpu_unit":"microseconds","run_arguments":{"service_name":"orders","profile_api_version":"v2"}},"metrics":{"cpu_avg":22.5,"mem_avg":48.0},"application_metadata_enabled":false}
 orders-app;main;handleOrder;futex_wait_[k] 5000000000
 `
-	const offcpuLegacySvcFile = `#{"profiling_mode":"offcpu","metadata":{"hostname":"host-1","run_arguments":{"service_name":"legacy-svc","profile_api_version":"v2"}},"application_metadata_enabled":false}
-app;main;sleep 4500000000
+	const k8sXdrFile = `#{"profiling_mode":"cpu","metadata":{"hostname":"k8s-node-1","cloud_info":{"instance_type":"c6i.2xlarge"},"run_arguments":{"service_name":"xdr-cluster","profile_api_version":"v2"}},"application_metadata_enabled":false}
+k8s_xql-engine_xdr-st-12345-xql-engine-6d8f9b7k4p-xk2p9_xdr-st_550e8400-e29b-41d4-a716-446655440000_0;main;executeQuery 75
+k8s_alert-mgr_xdr-st-12345-alert-mgr-6d8f9b7k4p-9m4zr_xdr-st_550e8400-e29b-41d4-a716-446655440001_0;main;evalRule 25
 `
 
 	ingestCollapsed(t, client, cpuOrdersFile, "orders", ts)
 	ingestCollapsed(t, client, offcpuOrdersFile, "orders", ts)
-	ingestCollapsed(t, client, offcpuLegacySvcFile, "legacy-svc", ts)
+	ingestCollapsed(t, client, k8sXdrFile, "xdr-cluster", ts)
 
 	// Force materialized view merges to verify SummingMergeTree never merges cpu + offcpu.
 	for _, tbl := range []string{"samples", "samples_1min", "samples_1hour_all", "samples_1hour", "samples_1day_all", "samples_1day"} {
@@ -167,7 +170,7 @@ app;main;sleep 4500000000
 			t.Fatalf("FetchServices: %v", err)
 		}
 		sort.Strings(services)
-		want := []string{"batch-job", "legacy-svc", "orders", "web-api"}
+		want := []string{"batch-job", "orders", "web-api", "xdr-cluster"}
 		if fmt.Sprintf("%v", services) != fmt.Sprintf("%v", want) {
 			t.Errorf("services = %v, want %v", services, want)
 		}
@@ -384,29 +387,64 @@ app;main;sleep 4500000000
 		}
 	})
 
-	t.Run("LegacyMigrationPreservesCPUAndIsolatesOffCPU", func(t *testing.T) {
-		cpuStats, err := client.FetchSummaryStats(ctx, request.SummaryQuery{
+	t.Run("SchemaV2CleanResetAndNamespaceFilter", func(t *testing.T) {
+		// Verify legacy v1 rows were cleanly wiped during v2 reset.
+		legacyStats, err := client.FetchSummaryStats(ctx, request.SummaryQuery{
 			TimeRangeQuery: timeRange,
 			Service:        "legacy-svc",
 			ProfileType:    "cpu",
 		}, "")
 		if err != nil {
-			t.Fatalf("FetchSummaryStats legacy cpu: %v", err)
+			t.Fatalf("FetchSummaryStats legacy-svc: %v", err)
 		}
-		if cpuStats.Samples != 42 {
-			t.Errorf("migrated legacy cpu samples = %d, want 42", cpuStats.Samples)
+		if legacyStats.Samples != 0 {
+			t.Errorf("expected legacy-svc to be wiped on v2 reset, got %d samples", legacyStats.Samples)
 		}
 
-		offStats, err := client.FetchSummaryStats(ctx, request.SummaryQuery{
+		// Verify first-class Namespace discovery and filtering.
+		namespaces, err := client.FetchFieldValues(ctx, "Namespace", request.QueryMetaQuery{
 			TimeRangeQuery: timeRange,
-			Service:        "legacy-svc",
-			ProfileType:    "offcpu",
+			Service:        "xdr-cluster",
+			LookupTarget:   "namespace",
 		}, "")
 		if err != nil {
-			t.Fatalf("FetchSummaryStats legacy offcpu: %v", err)
+			t.Fatalf("FetchFieldValues(Namespace): %v", err)
 		}
-		if offStats.Samples != 4_500_000_000 {
-			t.Errorf("migrated offcpu samples = %d, want 4500000000", offStats.Samples)
+		if len(namespaces) != 1 || namespaces[0] != "xdr-st" {
+			t.Fatalf("expected namespace [xdr-st], got %v", namespaces)
+		}
+
+		workloads, err := client.FetchFieldValues(ctx, "ContainerEnvName", request.QueryMetaQuery{
+			TimeRangeQuery: timeRange,
+			Service:        "xdr-cluster",
+			LookupTarget:   "workload",
+		}, "")
+		if err != nil {
+			t.Fatalf("FetchFieldValues(ContainerEnvName): %v", err)
+		}
+		sort.Strings(workloads)
+		if len(workloads) != 2 || workloads[0] != "xdr-st/xdr-st-12345-alert-mgr" || workloads[1] != "xdr-st/xdr-st-12345-xql-engine" {
+			t.Fatalf("unexpected k8s workloads: %v", workloads)
+		}
+
+		nsGraph, err := client.GetTopFrames(ctx, request.FlameGraphQuery{
+			TimeRangeQuery: timeRange,
+			FiltersQuery:   request.FiltersQuery{Namespace: []string{"xdr-st"}},
+			Service:        "xdr-cluster",
+			StacksNum:      10000,
+			Resolution:     "raw",
+		}, "")
+		if err != nil {
+			t.Fatalf("GetTopFrames(Namespace=xdr-st): %v", err)
+		}
+		var nsTotal int64
+		for _, f := range nsGraph.Frames {
+			if f.IsRoot {
+				nsTotal += f.Samples
+			}
+		}
+		if nsTotal != 100 {
+			t.Errorf("expected namespace xdr-st total 100, got %d", nsTotal)
 		}
 	})
 
@@ -519,6 +557,61 @@ app;main;sleep 4500000000
 		web, ok := bySvc["web-api"]
 		if !ok || web.cpu != 30 || web.nodes != 2 {
 			t.Errorf("unexpected web-api overview: %+v", web)
+		}
+	})
+
+	t.Run("SamplesNameDedupAndHousekeeper", func(t *testing.T) {
+		// Re-ingest the exact same stacks on the same day; Go daily cache should avoid duplicating samples_name rows.
+		statusBefore, err := client.FetchDBStatus(ctx)
+		if err != nil {
+			t.Fatalf("FetchDBStatus before: %v", err)
+		}
+		var nameRowsBefore int64
+		for _, tbl := range statusBefore.Tables {
+			if tbl.Name == "samples_name" {
+				nameRowsBefore = tbl.Rows
+			}
+		}
+		ingestCollapsed(t, client, collapsedFile1, "web-api", ts)
+		statusAfter, err := client.FetchDBStatus(ctx)
+		if err != nil {
+			t.Fatalf("FetchDBStatus after: %v", err)
+		}
+		var nameRowsAfter int64
+		for _, tbl := range statusAfter.Tables {
+			if tbl.Name == "samples_name" {
+				nameRowsAfter = tbl.Rows
+			}
+		}
+		if nameRowsAfter != nameRowsBefore {
+			t.Errorf("expected samples_name rows unchanged (%d) after duplicate day insert, got %d", nameRowsBefore, nameRowsAfter)
+		}
+
+		// Insert expired (20d old) and epoch-0 (1970-01-01) rows, then run housekeeper.
+		oldTS := ts.AddDate(0, 0, -20)
+		epochTS := time.Unix(0, 0).UTC()
+		if err := client.InsertStacks(ctx, []db.StackRecord{
+			{Timestamp: oldTS, Service: "expired-svc", ProfileType: "cpu", NumSamples: 10, CallStackHash: 9001, CallStackName: "old_fn", CallStackParent: 0},
+			{Timestamp: epochTS, Service: "epoch-svc", ProfileType: "cpu", NumSamples: 5, CallStackHash: 9002, CallStackName: "epoch_fn", CallStackParent: 0},
+		}); err != nil {
+			t.Fatalf("InsertStacks expired/epoch: %v", err)
+		}
+
+		if err := client.RunHousekeepingOnce(ctx, ts); err != nil {
+			t.Fatalf("RunHousekeepingOnce: %v", err)
+		}
+
+		// Both expired-svc and epoch-svc must be gone after partition drop.
+		allSvcs, err := client.FetchServices(ctx, request.ServicesQuery{
+			TimeRangeQuery: request.TimeRangeQuery{StartTime: epochTS.Add(-time.Hour), EndTime: ts.Add(time.Hour)},
+		})
+		if err != nil {
+			t.Fatalf("FetchServices after housekeeping: %v", err)
+		}
+		for _, s := range allSvcs {
+			if s == "expired-svc" || s == "epoch-svc" {
+				t.Errorf("expected housekeeper to drop partition for %q, still present in %v", s, allSvcs)
+			}
 		}
 	})
 }

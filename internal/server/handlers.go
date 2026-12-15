@@ -148,6 +148,7 @@ func (s *Server) QueryMeta(c *gin.Context) {
 	}
 
 	mapping := map[string]string{
+		"namespace":     "Namespace",
 		"container":     "ContainerName",
 		"hostname":      "HostName",
 		"instance_type": "InstanceType",
@@ -158,7 +159,7 @@ func (s *Server) QueryMeta(c *gin.Context) {
 	var resp modelresponse.ExecTimeInterface
 
 	switch params.LookupTarget {
-	case "hostname", "instance_type", "container", "workload":
+	case "hostname", "instance_type", "namespace", "container", "workload":
 		field := mapping[params.LookupTarget]
 		res, qErr := s.DB.FetchFieldValues(ctx, field, params, query)
 		if qErr != nil {

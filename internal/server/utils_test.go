@@ -19,6 +19,7 @@ package server
 
 import (
 	"testing"
+	"time"
 
 	"github.com/a8m/rql"
 )
@@ -44,11 +45,16 @@ func TestBuildQuery(t *testing.T) {
 			`,
 			parser: QueryParser,
 			outputs: []string{
-				"AND ContainerEnvName <> 'order-router-ar' AND (HostName = 'i-052b60b314570ca6c' " +
+				"ContainerEnvName <> 'order-router-ar' AND (HostName = 'i-052b60b314570ca6c' " +
 					"OR HostName = 'i-0dc8c3917b36b7bcb' OR HostName = 'i-000a551704de2f0ab')",
-				"AND (HostName = 'i-052b60b314570ca6c' OR HostName = 'i-0dc8c3917b36b7bcb' " +
+				"(HostName = 'i-052b60b314570ca6c' OR HostName = 'i-0dc8c3917b36b7bcb' " +
 					"OR HostName = 'i-000a551704de2f0ab') AND ContainerEnvName <> 'order-router-ar'",
 			},
+		},
+		{
+			arg:     `{"filter": {"HostName": "bad\\' OR 1=1--"}}`,
+			outputs: []string{`HostName = 'bad\\\' OR 1=1--'`},
+			parser:  QueryParser,
 		},
 		{
 			arg:     "{}",
@@ -71,5 +77,26 @@ func TestBuildQuery(t *testing.T) {
 		if !matched {
 			t.Errorf("%v != %v", query, test.outputs[0])
 		}
+	}
+}
+
+func TestResolveProfileTimestamp(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	// Valid recent startTime is preserved.
+	recent := now.Add(-2 * time.Minute)
+	if got := resolveProfileTimestamp(recent, now); !got.Equal(recent) {
+		t.Fatalf("expected recent timestamp %v, got %v", recent, got)
+	}
+
+	// Zero, far-future, or older-than-TTL startTime falls back to now.
+	if got := resolveProfileTimestamp(time.Time{}, now); !got.Equal(now) {
+		t.Fatalf("expected now for zero startTime, got %v", got)
+	}
+	if got := resolveProfileTimestamp(now.Add(2*time.Hour), now); !got.Equal(now) {
+		t.Fatalf("expected now for far-future startTime, got %v", got)
+	}
+	if got := resolveProfileTimestamp(now.Add(-8*24*time.Hour), now); !got.Equal(now) {
+		t.Fatalf("expected now for expired startTime, got %v", got)
 	}
 }

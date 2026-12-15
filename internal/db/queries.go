@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -41,13 +42,27 @@ const (
 	day                            = time.Hour * 24
 	defaultStep                    = "1 minute"
 	frameQueryChunkLimitMultiplier = 3
-	frameHashBatchSize             = 512
+	frameHashBatchSize             = 4096
+	frameNameMaxConcurrency        = 4
 	maxAncestorExpansionIters      = 16
 )
 
+var validIntervalRe = regexp.MustCompile(`(?i)^\s*([1-9][0-9]{0,4})\s+(second|minute|hour|day)s?\s*$`)
+
+func sanitizeInterval(raw string) (string, bool) {
+	m := validIntervalRe.FindStringSubmatch(raw)
+	if len(m) != 3 {
+		return "", false
+	}
+	return fmt.Sprintf("%s %s", m[1], strings.ToLower(m[2])), true
+}
+
 func resolveInterval(start, end time.Time, interval string) string {
-	if interval != "" {
-		return interval
+	if strings.TrimSpace(interval) != "" {
+		if clean, ok := sanitizeInterval(interval); ok {
+			return clean
+		}
+		log.WithField("interval", interval).Warn("ignoring invalid interval parameter")
 	}
 	diff := end.Sub(start)
 	if diff <= 0 {
@@ -82,14 +97,33 @@ func resolveInterval(start, end time.Time, interval string) string {
 	return cands[len(cands)-1].txt
 }
 
+func normalizeRawFilterExpr(filterQuery string) string {
+	q := strings.TrimSpace(filterQuery)
+	if q == "" {
+		return ""
+	}
+	// Strip legacy leading "AND " if a caller still includes it.
+	if len(q) >= 4 && strings.EqualFold(q[:4], "AND ") {
+		q = strings.TrimSpace(q[4:])
+	}
+	if q == "" {
+		return ""
+	}
+	return "(" + q + ")"
+}
+
 func BuildConditionsSq(p *request.FiltersQuery, filterQuery string) (tablePrefix string, where sq.Sqlizer) {
-	if filterQuery != "" {
-		return "", sq.Expr(filterQuery) // raw override
+	if clean := normalizeRawFilterExpr(filterQuery); clean != "" {
+		return "", sq.Expr(clean) // raw override safely parenthesized
 	}
 
 	tablePrefix = "_all"
-	parts := make([]sq.Sqlizer, 0, 4)
+	parts := make([]sq.Sqlizer, 0, 5)
 
+	if len(p.Namespace) > 0 {
+		tablePrefix = ""
+		parts = append(parts, sq.Eq{"Namespace": p.Namespace})
+	}
 	if len(p.ContainerName) > 0 {
 		tablePrefix = ""
 		parts = append(parts, sq.Eq{"ContainerName": p.ContainerName})
@@ -114,10 +148,11 @@ func BuildConditionsSq(p *request.FiltersQuery, filterQuery string) (tablePrefix
 }
 
 func buildMetricsConditions(p *request.FiltersQuery, filterQuery string) sq.Sqlizer {
-	if filterQuery != "" &&
-		!strings.Contains(filterQuery, "ContainerName") &&
-		!strings.Contains(filterQuery, "ContainerEnvName") {
-		return sq.Expr(filterQuery)
+	if clean := normalizeRawFilterExpr(filterQuery); clean != "" &&
+		!strings.Contains(clean, "Namespace") &&
+		!strings.Contains(clean, "ContainerName") &&
+		!strings.Contains(clean, "ContainerEnvName") {
+		return sq.Expr(clean)
 	}
 	if p == nil {
 		return nil
@@ -498,28 +533,43 @@ func (c *ChDBClient) fetchFrameNames(
 	batches := splitHashBatches(hashes, frameHashBatchSize)
 	entry := log.WithFields(log.Fields{"service": service, "table": "flamedb.samples_name"})
 
+	var (
+		mu sync.Mutex
+		eg errgroup.Group
+	)
+	eg.SetLimit(frameNameMaxConcurrency)
+
 	for _, hashBatch := range batches {
-		qb := sq.
-			Select("CallStackHash", "any(CallStackName) AS CallStackName").
-			From("flamedb.samples_name").
-			Where(sq.Eq{"Service": service}).
-			Where("Timestamp >= ? AND Timestamp < ?", startDay, endDay).
-			Where(sq.Eq{"CallStackHash": hashBatch}).
-			GroupBy("CallStackHash").
-			Suffix("SETTINGS max_query_size=4194304")
+		batch := hashBatch
+		eg.Go(func() error {
+			qb := sq.
+				Select("CallStackHash", "any(CallStackName) AS CallStackName").
+				From("flamedb.samples_name").
+				Where(sq.Eq{"Service": service}).
+				Where("Timestamp >= ? AND Timestamp < ?", startDay, endDay).
+				Where(sq.Eq{"CallStackHash": batch}).
+				GroupBy("CallStackHash").
+				Suffix("SETTINGS max_query_size=4194304")
 
-		query, args, err := qb.ToSql()
-		if err != nil {
-			return nil, err
-		}
+			query, args, err := qb.ToSql()
+			if err != nil {
+				return err
+			}
 
-		batchNames, err := QueryRows[map[int64]string](ctx, c.client, entry, query, args, scanFrameNames)
-		if err != nil {
-			return nil, err
-		}
-		for hash, name := range batchNames {
-			names[hash] = name
-		}
+			batchNames, err := QueryRows[map[int64]string](ctx, c.client, entry, query, args, scanFrameNames)
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			for hash, name := range batchNames {
+				names[hash] = name
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, err
 	}
 	return names, nil
 }
@@ -711,15 +761,27 @@ func (c *ChDBClient) FetchProfileTypes(ctx context.Context, params request.Query
 	return types, nil
 }
 
+// minuteTableRange aligns a query window to flamedb.samples_1min's 1-minute bucket timestamps
+// (toStartOfMinute) so opening-minute samples are not dropped on non-minute-aligned windows.
+func minuteTableRange(start, end time.Time) (time.Time, time.Time) {
+	s := start.UTC().Truncate(time.Minute)
+	e := end.UTC()
+	if !e.After(s) {
+		e = s.Add(time.Minute)
+	}
+	return s, e
+}
+
 func (c *ChDBClient) FetchSampleCount(ctx context.Context, params request.QueryMetaQuery,
 	filterQuery string) ([]response.SamplePoint, error) {
 	interval := resolveInterval(params.StartTime, params.EndTime, params.Interval)
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	entry := log.WithField("service", params.Service)
 	query := sq.Select(fmt.Sprintf("toStartOfInterval(Timestamp, INTERVAL %s) as Datetime, toInt64(SUM(NumSamples))", interval)).
 		From("flamedb.samples_1min").
 		Where(sq.Eq{"Service": params.Service}).
 		Where(profileTypeCondition(params.ProfileType)).
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin).
 		GroupBy("Datetime").
 		OrderBy("Datetime ASC").
 		Suffix(fmt.Sprintf("WITH FILL STEP INTERVAL %s", interval))
@@ -755,10 +817,12 @@ func (c *ChDBClient) FetchMetricsGraph(ctx context.Context, params request.Metri
 		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
 		GroupBy("Datetime").
 		OrderBy("Datetime ASC").
-		Suffix(fmt.Sprintf("WITH FILL STEP INTERVAL %s INTERPOLATE(MaxMemory, MaxCPU, CPUArray, PsiCpuSome, PsiIoSome, PsiIoFull, PsiMemSome, PsiMemFull)", interval))
+		Suffix(fmt.Sprintf("WITH FILL STEP INTERVAL %s INTERPOLATE(PsiCpuSome AS -1.0, PsiIoSome AS -1.0, PsiIoFull AS -1.0, PsiMemSome AS -1.0, PsiMemFull AS -1.0)", interval))
 
 	if filterQuery != "" {
-		inner = inner.Where(sq.Expr(filterQuery))
+		if clean := normalizeRawFilterExpr(filterQuery); clean != "" {
+			inner = inner.Where(sq.Expr(clean))
+		}
 	} else {
 		if len(params.HostName) > 0 {
 			inner = inner.Where(sq.Eq{"HostName": params.HostName})
@@ -771,7 +835,7 @@ func (c *ChDBClient) FetchMetricsGraph(ctx context.Context, params request.Metri
 	query := sq.
 		Select(
 			"Datetime",
-			"arrayAvg(flatten(groupArray(CPUArray)))",
+			"if(empty(flatten(groupArray(CPUArray))), 0.0, arrayAvg(flatten(groupArray(CPUArray))))",
 			"MAX(MaxCPU)",
 			"AVG(MaxMemory)",
 			"MAX(MaxMemory)",
@@ -832,6 +896,7 @@ func (c *ChDBClient) FetchSummaryStats(ctx context.Context, params request.Summa
 	filterQuery string) (response.SummaryStats, error) {
 	entry := log.WithField("service", params.Service)
 
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	samplesQuery := sq.
 		Select(
 			"toInt64(ifNull(sum(NumSamples), 0)) AS Samples",
@@ -840,7 +905,7 @@ func (c *ChDBClient) FetchSummaryStats(ctx context.Context, params request.Summa
 		From("flamedb.samples_1min").
 		Where(sq.Eq{"Service": params.Service}).
 		Where(profileTypeCondition(params.ProfileType)).
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime)
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin)
 	_, samplesQuery = ApplyParams(samplesQuery, &params.FiltersQuery, filterQuery)
 
 	metricsQuery := sq.
