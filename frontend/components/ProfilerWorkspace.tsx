@@ -25,6 +25,8 @@ import {
   Columns2,
   Flame,
   GitFork,
+  Maximize2,
+  Minimize2,
   Palette,
   RotateCcw,
   Table2,
@@ -90,6 +92,8 @@ type ProfilerWorkspaceProps = {
   onExportPng: (canvasHandle: FlamegraphCanvasHandle | null) => void;
   onExportSvg: () => void;
   onExportCollapsed: () => void;
+  maximized?: boolean;
+  onToggleMaximize?: () => void;
 };
 
 function ProfilerWorkspace({
@@ -118,7 +122,9 @@ function ProfilerWorkspace({
   onResetRuntimes,
   onExportPng,
   onExportSvg,
-  onExportCollapsed
+  onExportCollapsed,
+  maximized = false,
+  onToggleMaximize
 }: ProfilerWorkspaceProps) {
   const colorScheme = useComputedColorScheme("light");
   const isDark = colorScheme === "dark";
@@ -454,6 +460,32 @@ function ProfilerWorkspace({
                 </button>
               ) : null}
             </>
+          ) : null}
+
+          {onToggleMaximize ? (
+            <Tooltip
+              label={
+                maximized
+                  ? "Restore summary & timeline panels"
+                  : "Maximize flamegraph area (hide summary & timeline)"
+              }
+              withArrow
+            >
+              <button
+                type="button"
+                className={`icon-btn square ${maximized ? "active-accent" : ""}`}
+                style={{ height: 32, width: 32 }}
+                aria-label={
+                  maximized
+                    ? "Restore summary and timeline panels"
+                    : "Maximize flamegraph area"
+                }
+                aria-pressed={maximized}
+                onClick={onToggleMaximize}
+              >
+                {maximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              </button>
+            </Tooltip>
           ) : null}
         </div>
       </div>

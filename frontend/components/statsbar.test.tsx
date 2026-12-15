@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
 import StatsBar from "./statsbar";
 import type { SummaryStats } from "../types";
 
@@ -59,5 +59,21 @@ describe("StatsBar", () => {
     );
     expect(screen.getByText("Off-CPU time")).toBeDefined();
     expect(screen.getByText("5.00 s")).toBeDefined();
+  });
+
+  it("renders compact bar when collapsed and triggers onToggleCollapse", () => {
+    const onToggle = vi.fn();
+    render(
+      <StatsBar
+        summary={summary}
+        collapsed={true}
+        onToggleCollapse={onToggle}
+      />
+    );
+    expect(screen.getByText("12.3K")).toBeDefined();
+    expect(screen.getByText("45.7% avg")).toBeDefined();
+    const expandBtn = screen.getByLabelText("Expand summary metrics");
+    fireEvent.click(expandBtn);
+    expect(onToggle).toHaveBeenCalledOnce();
   });
 });

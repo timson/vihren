@@ -36,7 +36,18 @@ import type {
 
 const FILTER_STORAGE_KEY = "flamedb:selected_filters";
 const STACKS_NUM_STORAGE_KEY = "flamedb:stacks_num";
+const STATS_COLLAPSED_KEY = "vihren:stats_collapsed";
+const TIMELINE_COLLAPSED_KEY = "vihren:timeline_collapsed";
+const MAXIMIZED_STORAGE_KEY = "vihren:flamegraph_maximized";
 const DEFAULT_STACKS_NUM = 10000;
+
+function readStoredBool(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
 
 function readInitialUrlState() {
   const params = new URLSearchParams(window.location.search);
@@ -147,6 +158,15 @@ function App() {
     useState<RuntimeKey[]>(allRuntimeKeys);
   const [stacksNum, setStacksNum] = useState<number>(readStoredStacksNum);
   const [autoRefreshMs, setAutoRefreshMs] = useState<AutoRefreshInterval>(0);
+  const [statsCollapsed, setStatsCollapsed] = useState(() =>
+    readStoredBool(STATS_COLLAPSED_KEY)
+  );
+  const [timelineCollapsed, setTimelineCollapsed] = useState(() =>
+    readStoredBool(TIMELINE_COLLAPSED_KEY)
+  );
+  const [flamegraphMaximized, setFlamegraphMaximized] = useState(() =>
+    readStoredBool(MAXIMIZED_STORAGE_KEY)
+  );
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -385,9 +405,45 @@ function App() {
     );
   }, []);
 
+  const handleToggleStatsCollapsed = useCallback(() => {
+    setStatsCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STATS_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const handleToggleTimelineCollapsed = useCallback(() => {
+    setTimelineCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(TIMELINE_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const handleToggleMaximize = useCallback(() => {
+    setFlamegraphMaximized((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(MAXIMIZED_STORAGE_KEY, next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
+
   const handlePinFunction = useCallback((frameName: string) => {
     setPinnedFunction(frameName);
     setGraphView("function");
+    setFlamegraphMaximized(false);
+    setTimelineCollapsed(false);
+    try {
+      localStorage.setItem(MAXIMIZED_STORAGE_KEY, "0");
+      localStorage.setItem(TIMELINE_COLLAPSED_KEY, "0");
+    } catch {}
   }, []);
 
   const handleUnpinFunction = useCallback(() => {
@@ -563,34 +619,42 @@ function App() {
               </div>
             ) : null}
 
-            <StatsBar
-              summary={summaryStats}
-              loading={loadingSummary}
-              queryExecTime={graphData?.exec_time}
-              profileType={profileType}
-            />
+            {!flamegraphMaximized ? (
+              <>
+                <StatsBar
+                  summary={summaryStats}
+                  loading={loadingSummary}
+                  queryExecTime={graphData?.exec_time}
+                  profileType={profileType}
+                  collapsed={statsCollapsed}
+                  onToggleCollapse={handleToggleStatsCollapsed}
+                />
 
-            <TimelinePanel
-              graphView={graphView}
-              onGraphViewChange={setGraphView}
-              profileType={profileType}
-              sampleBins={sampleBins}
-              loadingSamples={loadingSamples}
-              metricsPoints={metricsGraph}
-              loadingMetrics={loadingMetrics}
-              pinnedFunction={pinnedFunction}
-              functionTimeline={functionTimeline}
-              loadingFunctionTimeline={loadingFunctionTimeline}
-              onUnpinFunction={handleUnpinFunction}
-              resetKey={samplesResetKey}
-              onSelectRange={(start, end) => {
-                applyTimeSelection(
-                  formatDateTimeLocal(start),
-                  formatDateTimeLocal(end)
-                );
-                setSamplesResetKey((prev) => prev + 1);
-              }}
-            />
+                <TimelinePanel
+                  graphView={graphView}
+                  onGraphViewChange={setGraphView}
+                  profileType={profileType}
+                  sampleBins={sampleBins}
+                  loadingSamples={loadingSamples}
+                  metricsPoints={metricsGraph}
+                  loadingMetrics={loadingMetrics}
+                  pinnedFunction={pinnedFunction}
+                  functionTimeline={functionTimeline}
+                  loadingFunctionTimeline={loadingFunctionTimeline}
+                  onUnpinFunction={handleUnpinFunction}
+                  resetKey={samplesResetKey}
+                  collapsed={timelineCollapsed}
+                  onToggleCollapse={handleToggleTimelineCollapsed}
+                  onSelectRange={(start, end) => {
+                    applyTimeSelection(
+                      formatDateTimeLocal(start),
+                      formatDateTimeLocal(end)
+                    );
+                    setSamplesResetKey((prev) => prev + 1);
+                  }}
+                />
+              </>
+            ) : null}
 
             <ProfilerWorkspace
               profileType={profileType}
@@ -619,6 +683,8 @@ function App() {
               onExportPng={handleExportPng}
               onExportSvg={handleExportSvg}
               onExportCollapsed={handleExportCollapsed}
+              maximized={flamegraphMaximized}
+              onToggleMaximize={handleToggleMaximize}
             />
           </>
         )}

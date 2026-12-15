@@ -1,4 +1,13 @@
-import { Activity, Clock, Cpu, HardDrive, MemoryStick, Server } from "lucide-react";
+import {
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Server
+} from "lucide-react";
 import { formatProfileValueCompact, formatProfileValueDetailed } from "../lib/format";
 import { formatLatency } from "../lib/time";
 import type { ProfileType, SummaryStats } from "../types";
@@ -8,6 +17,8 @@ type StatsBarProps = {
   loading?: boolean;
   queryExecTime?: number;
   profileType?: ProfileType;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 };
 
 const compactNumber = new Intl.NumberFormat("en", {
@@ -35,7 +46,9 @@ function StatsBar({
   summary,
   loading,
   queryExecTime,
-  profileType = "cpu"
+  profileType = "cpu",
+  collapsed = false,
+  onToggleCollapse
 }: StatsBarProps) {
   const isReady = Boolean(summary) && !loading;
   const safeSummary = summary ?? {
@@ -64,6 +77,69 @@ function StatsBar({
     ) : (
       <Activity size={14} aria-hidden="true" />
     );
+
+  const primaryValue = isReady
+    ? profileType === "cpu"
+      ? formatSamples(safeSummary.samples)
+      : formatProfileValueCompact(safeSummary.samples, profileType)
+    : "—";
+
+  if (collapsed) {
+    return (
+      <div
+        className="stats-collapsed-bar"
+        role="region"
+        aria-label="Summary metrics"
+      >
+        <div className="stats-collapsed-items">
+          <span className="stats-collapsed-item">
+            {primaryIcon}
+            <span className="stats-collapsed-label">{primaryLabel}:</span>
+            <strong>{primaryValue}</strong>
+            {latency ? <span className="stat-sub">({latency})</span> : null}
+          </span>
+          <span className="stats-collapsed-sep" aria-hidden="true">·</span>
+          <span className="stats-collapsed-item">
+            <Cpu size={13} aria-hidden="true" />
+            <span className="stats-collapsed-label">CPU:</span>
+            <strong>{isReady ? `${formatPercent(safeSummary.avg_cpu)} avg` : "—"}</strong>
+            {isReady ? (
+              <span className="stat-sub">max {formatPercent(safeSummary.max_cpu)}</span>
+            ) : null}
+          </span>
+          <span className="stats-collapsed-sep" aria-hidden="true">·</span>
+          <span className="stats-collapsed-item">
+            <MemoryStick size={13} aria-hidden="true" />
+            <span className="stats-collapsed-label">Memory:</span>
+            <strong>{isReady ? `${formatPercent(safeSummary.avg_memory)} avg` : "—"}</strong>
+            {isReady ? (
+              <span className="stat-sub">max {formatPercent(safeSummary.max_memory)}</span>
+            ) : null}
+          </span>
+          <span className="stats-collapsed-sep" aria-hidden="true">·</span>
+          <span className="stats-collapsed-item">
+            <Server size={13} aria-hidden="true" />
+            <strong>{isReady ? String(safeSummary.nodes) : "—"}</strong>
+            <span className="stats-collapsed-label">
+              {safeSummary.nodes === 1 ? "node" : "nodes"}
+            </span>
+          </span>
+        </div>
+        {onToggleCollapse ? (
+          <button
+            type="button"
+            className="collapse-toggle-btn"
+            aria-label="Expand summary metrics"
+            aria-expanded={false}
+            title="Expand summary cards"
+            onClick={onToggleCollapse}
+          >
+            <ChevronDown size={14} />
+          </button>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div className="stats-grid" role="region" aria-label="Summary metrics">
@@ -196,6 +272,18 @@ function StatsBar({
             <Server size={14} aria-hidden="true" />
             Nodes
           </span>
+          {onToggleCollapse ? (
+            <button
+              type="button"
+              className="collapse-toggle-btn"
+              aria-label="Collapse summary metrics"
+              aria-expanded={true}
+              title="Collapse summary row to expand flamegraph area"
+              onClick={onToggleCollapse}
+            >
+              <ChevronUp size={14} />
+            </button>
+          ) : null}
         </div>
         <div className="stat-value-row">
           <span className="stat-primary">

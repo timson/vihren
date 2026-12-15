@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   Activity,
   ChevronDown,
+  ChevronsUpDown,
   ChevronUp,
   Cpu,
   Gauge,
@@ -34,6 +35,8 @@ type TimelinePanelProps = {
   onUnpinFunction: () => void;
   resetKey: number;
   onSelectRange: (start: Date, end: Date) => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 };
 
 function TimelinePanel({
@@ -49,9 +52,18 @@ function TimelinePanel({
   loadingFunctionTimeline,
   onUnpinFunction,
   resetKey,
-  onSelectRange
+  onSelectRange,
+  collapsed = false,
+  onToggleCollapse
 }: TimelinePanelProps) {
   const [expanded, setExpanded] = useState(false);
+
+  const handleSelectTab = (mode: GraphViewMode) => {
+    onGraphViewChange(mode);
+    if (collapsed && onToggleCollapse) {
+      onToggleCollapse();
+    }
+  };
 
   const primaryTabLabel =
     profileType === "offcpu"
@@ -61,7 +73,10 @@ function TimelinePanel({
         : "Samples";
 
   return (
-    <section className="timeline-card" aria-label="Activity timeline">
+    <section
+      className={`timeline-card ${collapsed ? "collapsed" : ""}`}
+      aria-label="Activity timeline"
+    >
       <div className="timeline-header">
         <div className="timeline-tabs" role="tablist" aria-label="Timeline metric">
           <button
@@ -69,7 +84,7 @@ function TimelinePanel({
             role="tab"
             aria-selected={graphView === "samples"}
             className={`timeline-tab ${graphView === "samples" ? "active" : ""}`}
-            onClick={() => onGraphViewChange("samples")}
+            onClick={() => handleSelectTab("samples")}
           >
             <Activity size={13} aria-hidden="true" />
             {primaryTabLabel}
@@ -79,7 +94,7 @@ function TimelinePanel({
             role="tab"
             aria-selected={graphView === "cpu"}
             className={`timeline-tab ${graphView === "cpu" ? "active" : ""}`}
-            onClick={() => onGraphViewChange("cpu")}
+            onClick={() => handleSelectTab("cpu")}
           >
             <Cpu size={13} aria-hidden="true" />
             CPU
@@ -89,7 +104,7 @@ function TimelinePanel({
             role="tab"
             aria-selected={graphView === "memory"}
             className={`timeline-tab ${graphView === "memory" ? "active" : ""}`}
-            onClick={() => onGraphViewChange("memory")}
+            onClick={() => handleSelectTab("memory")}
           >
             <MemoryStick size={13} aria-hidden="true" />
             Memory
@@ -99,7 +114,7 @@ function TimelinePanel({
             role="tab"
             aria-selected={graphView === "psi"}
             className={`timeline-tab ${graphView === "psi" ? "active" : ""}`}
-            onClick={() => onGraphViewChange("psi")}
+            onClick={() => handleSelectTab("psi")}
             title="Linux Pressure Stall Information (CPU / I/O / Memory)"
           >
             <Gauge size={13} aria-hidden="true" />
@@ -111,7 +126,7 @@ function TimelinePanel({
               role="tab"
               aria-selected={graphView === "function"}
               className={`timeline-tab ${graphView === "function" ? "active" : ""}`}
-              onClick={() => onGraphViewChange("function")}
+              onClick={() => handleSelectTab("function")}
               title={`Pinned function: ${pinnedFunction}`}
               style={{ maxWidth: 260 }}
             >
@@ -211,21 +226,42 @@ function TimelinePanel({
               % of {primaryTabLabel}
             </span>
           ) : null}
-          <span>Drag to zoom range</span>
-          <button
-            type="button"
-            className="search-reset"
-            aria-label={expanded ? "Collapse timeline" : "Expand timeline"}
-            title={expanded ? "Collapse chart height" : "Expand chart height"}
-            onClick={() => setExpanded((prev) => !prev)}
-            style={{ display: "inline-flex", alignItems: "center", gap: 3 }}
-          >
-            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          </button>
+          {!collapsed ? (
+            <>
+              <span>Drag to zoom range</span>
+              <button
+                type="button"
+                className="collapse-toggle-btn"
+                aria-label={expanded ? "Compact chart height" : "Tall chart height"}
+                title={expanded ? "Switch to compact chart height" : "Switch to taller chart height"}
+                onClick={() => setExpanded((prev) => !prev)}
+              >
+                <ChevronsUpDown size={14} />
+              </button>
+            </>
+          ) : (
+            <span>Chart collapsed</span>
+          )}
+          {onToggleCollapse ? (
+            <button
+              type="button"
+              className="collapse-toggle-btn"
+              aria-label={collapsed ? "Expand timeline chart" : "Collapse timeline chart"}
+              aria-expanded={!collapsed}
+              title={
+                collapsed
+                  ? "Show timeline chart"
+                  : "Hide timeline chart to expand flamegraph area"
+              }
+              onClick={onToggleCollapse}
+            >
+              {collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            </button>
+          ) : null}
         </div>
       </div>
 
-      {graphView === "samples" ? (
+      {collapsed ? null : graphView === "samples" ? (
         <SamplesTimeline
           bins={sampleBins}
           loading={loadingSamples}
