@@ -206,7 +206,7 @@ func TestStreamableHTTPMCPProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client connect failed: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	// 1. Verify all 11 tools are listed with read-only annotations.
 	toolsRes, err := session.ListTools(ctx, nil)

@@ -25,9 +25,9 @@ import (
 
 func TestBuildQuery(t *testing.T) {
 	tests := []struct {
-		arg    string
-		output string
-		parser *rql.Parser
+		arg     string
+		outputs []string
+		parser  *rql.Parser
 	}{
 		{
 			arg: `
@@ -43,13 +43,17 @@ func TestBuildQuery(t *testing.T) {
 				}
 			`,
 			parser: QueryParser,
-			output: "AND ContainerEnvName <> 'order-router-ar' AND (HostName = 'i-052b60b314570ca6c' " +
-				"OR HostName = 'i-0dc8c3917b36b7bcb' OR HostName = 'i-000a551704de2f0ab')",
+			outputs: []string{
+				"AND ContainerEnvName <> 'order-router-ar' AND (HostName = 'i-052b60b314570ca6c' " +
+					"OR HostName = 'i-0dc8c3917b36b7bcb' OR HostName = 'i-000a551704de2f0ab')",
+				"AND (HostName = 'i-052b60b314570ca6c' OR HostName = 'i-0dc8c3917b36b7bcb' " +
+					"OR HostName = 'i-000a551704de2f0ab') AND ContainerEnvName <> 'order-router-ar'",
+			},
 		},
 		{
-			arg:    "{}",
-			output: "",
-			parser: QueryParser,
+			arg:     "{}",
+			outputs: []string{""},
+			parser:  QueryParser,
 		},
 	}
 	for _, test := range tests {
@@ -57,8 +61,15 @@ func TestBuildQuery(t *testing.T) {
 		if err != nil {
 			t.Errorf("%v", err)
 		}
-		if query != test.output {
-			t.Errorf("%v != %v", query, test.output)
+		matched := false
+		for _, expected := range test.outputs {
+			if query == expected {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("%v != %v", query, test.outputs[0])
 		}
 	}
 }

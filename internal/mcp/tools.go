@@ -206,7 +206,7 @@ func registerProfileSummaryTool(s *mcp.Server, store Store) {
 		}
 		pt := request.NormalizeProfileType(in.ProfileType)
 		tr := request.TimeRangeQuery{StartTime: start, EndTime: end}
-		fq := in.FiltersInput.toRequest()
+		fq := in.toRequest()
 
 		var (
 			stats response.SummaryStats
@@ -301,7 +301,7 @@ func registerFilterValuesTool(s *mcp.Server, store Store) {
 
 		q := request.QueryMetaQuery{
 			TimeRangeQuery: request.TimeRangeQuery{StartTime: start, EndTime: end},
-			FiltersQuery:   in.FiltersInput.toRequest(),
+			FiltersQuery:   in.toRequest(),
 			Service:        service,
 			ProfileType:    request.NormalizeProfileType(in.ProfileType),
 		}
@@ -666,7 +666,7 @@ func registerFunctionTimelineTool(s *mcp.Server, store Store) {
 		pt := request.NormalizeProfileType(in.ProfileType)
 		pts, err := store.FetchFunctionTimeline(ctx, request.QueryMetaQuery{
 			TimeRangeQuery: request.TimeRangeQuery{StartTime: start, EndTime: end},
-			FiltersQuery:   in.FiltersInput.toRequest(),
+			FiltersQuery:   in.toRequest(),
 			Service:        service,
 			ProfileType:    pt,
 			FunctionName:   fn,
@@ -862,7 +862,7 @@ func registerSampleVolumeTimelineTool(s *mcp.Server, store Store) {
 		pt := request.NormalizeProfileType(in.ProfileType)
 		pts, err := store.FetchSampleCount(ctx, request.QueryMetaQuery{
 			TimeRangeQuery: request.TimeRangeQuery{StartTime: start, EndTime: end},
-			FiltersQuery:   in.FiltersInput.toRequest(),
+			FiltersQuery:   in.toRequest(),
 			Service:        service,
 			ProfileType:    pt,
 			Interval:       strings.TrimSpace(in.Interval),
