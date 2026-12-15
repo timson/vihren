@@ -39,12 +39,12 @@ COPY sql /app/sql
 COPY scripts /app/scripts
 COPY replace.yaml /app/replace.yaml
 
-ARG CHDB_VERSION=v4.0.2
+ARG CHDB_VERSION=v26.11.1
 
 RUN set -e; \
     echo "TARGETARCH=${TARGETARCH}"; \
     if [ "${TARGETARCH}" = "arm64" ]; then platform="linux-aarch64-libchdb.tar.gz"; else platform="linux-x86_64-libchdb.tar.gz"; fi; \
-    url="https://github.com/chdb-io/chdb/releases/download/${CHDB_VERSION}/${platform}"; \
+    url="https://github.com/chdb-io/chdb-core/releases/download/${CHDB_VERSION}/${platform}"; \
     echo "Downloading libchdb from ${url}"; \
     curl -L -o /tmp/libchdb.tar.gz "${url}"; \
     tar -xzf /tmp/libchdb.tar.gz -C /usr/local/lib; \

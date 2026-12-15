@@ -31,9 +31,11 @@ type QueueConfig struct {
 }
 
 type ChDBConfig struct {
-	Filename     string        `default:"flamedb"`
-	WriteBatchSize int           `default:"100_000"`
-	FlushEvery   time.Duration `default:"10s"`
+	Filename         string        `default:"flamedb"`
+	WriteBatchSize   int           `default:"100_000"`
+	FlushEvery       time.Duration `default:"10s"`
+	RetentionRawDays int           `default:"3"`
+	RetentionDays    int           `default:"14"`
 }
 
 type IndexerConfig struct {

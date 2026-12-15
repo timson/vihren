@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"io"
 	mathrand "math/rand"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -49,6 +48,20 @@ func (s *Server) Logs(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"status": "ok"})
 }
 
+const maxProfileBodyBytes = 64 << 20 // 64 MiB uncompressed upload cap
+
+func resolveProfileTimestamp(startTime time.Time, now time.Time) time.Time {
+	now = now.UTC()
+	if startTime.IsZero() {
+		return now
+	}
+	ts := startTime.UTC()
+	if ts.After(now.Add(10*time.Minute)) || ts.Before(now.Add(-7*24*time.Hour)) {
+		return now
+	}
+	return ts
+}
+
 func (s *Server) NewProfileV2(c *gin.Context) {
 	apiKey := c.GetHeader("Gprofiler-Api-Key")
 	serviceNameHeader := c.GetHeader("Gprofiler-Service-Name")
@@ -57,6 +70,8 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "missing gprofiler headers"})
 		return
 	}
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxProfileBodyBytes)
 
 	if c.GetHeader("Content-Encoding") == "gzip" {
 		gr, err := gzip.NewReader(c.Request.Body)
@@ -67,10 +82,15 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 		}
 		defer func() { _ = gr.Close() }()
 
-		decoded, err := io.ReadAll(gr)
+		decoded, err := io.ReadAll(io.LimitReader(gr, maxProfileBodyBytes+1))
 		if err != nil {
 			log.WithError(err).Warn("failed to decode gzip body")
 			c.JSON(http.StatusBadRequest, gin.H{"message": "invalid gzip body"})
+			return
+		}
+		if len(decoded) > maxProfileBodyBytes {
+			log.Warn("decompressed profile exceeds size limit")
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"message": "profile payload too large"})
 			return
 		}
 
@@ -79,6 +99,11 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 
 	var agentData request.AgentData
 	if err := c.ShouldBindJSON(&agentData); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"message": "profile payload too large"})
+			return
+		}
 		log.WithError(err).Warn("failed to parse json body")
 		c.JSON(http.StatusBadRequest, gin.H{"message": "invalid json body"})
 		return
@@ -122,17 +147,6 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 		return
 	}
 
-	metadataRaw["public_ip"] = clientIP(c.Request)
-
-	if cloudInfo, ok := metadataRaw["cloud_info"].(map[string]any); ok {
-		if instanceType, _ := cloudInfo["instance_type"].(string); instanceType != "" {
-			metadataRaw["instance_type"] = instanceType
-		}
-	}
-	if _, ok := metadataRaw["instance_type"]; !ok {
-		metadataRaw["instance_type"] = ""
-	}
-
 	agentVersion, _ := metadataRaw["agent_version"].(string)
 	if agentVersion == "" {
 		log.Warn("agent_version missing from metadata")
@@ -140,13 +154,14 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 		return
 	}
 
-	profileFileName := getProfileFileName(agentData.StartTime)
+	profileTS := resolveProfileTimestamp(agentData.StartTime, time.Now())
+	profileFileName := getProfileFileName(profileTS)
 	profileData := []byte(profile)
 
 	err = s.Indexer.Queue.Publish(context.Background(), indexer.Task{
 		Path:      profileFileName,
 		Service:   serviceNameHeader,
-		Timestamp: time.Now(),
+		Timestamp: profileTS,
 	}, profileData)
 
 	if err != nil {
@@ -158,18 +173,6 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 		Message: "ok",
 		GPID:    gpid,
 	})
-}
-
-func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		parts := strings.Split(forwarded, ",")
-		return strings.TrimSpace(parts[0])
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
 }
 
 func parseGPID(raw json.RawMessage) (int64, error) {

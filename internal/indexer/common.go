@@ -58,96 +58,276 @@ var base16RealWords = map[string]bool{
 	"facade":   true,
 }
 
+// 5-letter technical/Unix words that happen to contain only Kubernetes safe-alnum characters
+// (no vowels a/e/i/o/u/y and no 0/1/3), so they are not mistaken for standalone pod hashes.
+var vowellessTechWords = map[string]bool{
+	"btrfs": true,
+	"chgrp": true,
+	"chmod": true,
+	"crond": true,
+	"httpd": true,
+	"https": true,
+	"mkdir": true,
+	"pgsql": true,
+	"rmdir": true,
+	"rsync": true,
+	"shfmt": true,
+	"smtpd": true,
+	"tftpd": true,
+}
+
 func isDecimal(s string) bool {
-	_, err := strconv.ParseUint(s, 10, 64)
-	return err == nil
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isHex(s string) bool {
-	_, err := strconv.ParseUint(s, 16, 64)
-	return err == nil
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
-func shouldStrip(component string) bool {
-	if isDecimal(component) {
+func hasDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// isK8sSafeAlnum reports whether s consists exclusively of Kubernetes's SafeEncodeString /
+// rand.String alphabet: "bcdfghjklmnpqrstvwxz2456789" (lowercase consonants without y, digits 2,4-9).
+func isK8sSafeAlnum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'm',
+			'n', 'p', 'q', 'r', 's', 't', 'v', 'w', 'x', 'z',
+			'2', '4', '5', '6', '7', '8', '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerAlnum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isStandalonePodSuffix matches a 5-character Kubernetes GenerateName suffix used by
+// DaemonSets, Jobs, and ReplicaSets (e.g. "xk2p9", "twzfj").
+func isStandalonePodSuffix(s string) bool {
+	if len(s) != 5 {
+		return false
+	}
+	if !isK8sSafeAlnum(s) {
+		return false
+	}
+	return !vowellessTechWords[s]
+}
+
+// isPairedPodSuffix matches the trailing 5-character pod suffix when preceded by a
+// ReplicaSet hash or CronJob timestamp. Slightly broader than standalone to also accept
+// non-standard hex/alphanumeric 5-char suffixes containing digits (e.g. "1a2b3").
+func isPairedPodSuffix(s string) bool {
+	if len(s) != 5 {
+		return false
+	}
+	if isStandalonePodSuffix(s) {
 		return true
 	}
-	return len(component) >= 6 && isHex(component) && !base16RealWords[strings.ToLower(component)]
+	return isLowerAlnum(s) && hasDigit(s)
 }
 
+// isReplicaSetOrCronHash matches a Deployment ReplicaSet pod-template-hash (6-10 chars of
+// K8s SafeEncodeString, 7-10 char hex hash, or 8-10 digit legacy decimal hash) or a CronJob
+// unix-minute/timestamp segment (8-10 digits).
+func isReplicaSetOrCronHash(s string) bool {
+	n := len(s)
+	if n < 6 || n > 10 {
+		return false
+	}
+	// Legacy decimal RS hash or CronJob unix timestamp (8-10 digits).
+	if n >= 8 && isDecimal(s) {
+		return true
+	}
+	// Modern Kubernetes SafeEncodeString ReplicaSet hash (e.g. "6d8f9b7k4p", "7b9c4d5f8").
+	if isK8sSafeAlnum(s) && (n >= 8 || hasDigit(s)) {
+		return true
+	}
+	// Custom/older lowercase hex ReplicaSet hash (7-10 chars).
+	if n >= 7 && isHex(s) && !base16RealWords[strings.ToLower(s)] {
+		return true
+	}
+	return false
+}
+
+// isStatefulSetOrdinal matches a Kubernetes StatefulSet pod ordinal ("0", "1", ..., "9999").
+// Leading zeros (e.g. "01" in "kube-apiserver-node-01") are excluded because Kubernetes
+// StatefulSet ordinals never have leading zeros.
+func isStatefulSetOrdinal(s string) bool {
+	if s == "0" {
+		return true
+	}
+	if len(s) < 1 || len(s) > 4 || s[0] == '0' {
+		return false
+	}
+	return isDecimal(s)
+}
+
+// isK8sUID checks whether a segment looks like a Kubernetes pod UID (hyphenated UUID or
+// 32-char hex string, or kubelet static pod hash).
+func isK8sUID(s string) bool {
+	// Standard UUID: 8-4-4-4-12 (36 chars)
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' {
+		hexOnly := strings.ReplaceAll(s, "-", "")
+		return len(hexOnly) == 32 && isHex(hexOnly)
+	}
+	// Compact 32-char hex UID (some CRI/static pod formats)
+	if len(s) == 32 && isHex(s) {
+		return true
+	}
+	return false
+}
+
+// stripPodName removes Kubernetes controller-generated uniqueness suffixes from the RIGHT
+// end of a pod name, preserving semantic segments (including numbers or IDs in the middle
+// such as "xdr-st-12345-xql-engine").
 func stripPodName(name string) string {
-	var knownPrefixes = [2]string{"flink", "kube-proxy"}
-	for _, prefix := range knownPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return prefix
-		}
-	}
 	components := strings.Split(name, "-")
-	if len(components) < 2 {
+	n := len(components)
+	if n < 2 {
 		return name
 	}
-	newComponents := make([]string, 0)
-	for _, component := range components {
-		if shouldStrip(component) {
-			if len(newComponents) == 0 {
-				// Nothing semantically meaningful yet. The raw subservice name starts with a uniqueness
-				// marker. Strip it and continue.
-				continue
-			} else {
-				// We have semantically meaningful components and now we see a uniqueness marker -- assume
-				// the rest is a marker.
-				break
-			}
-		}
-		newComponents = append(newComponents, component)
+
+	last := components[n-1]
+
+	// 1. Deployment (ReplicaSet -> Pod) or CronJob (Job -> Pod):
+	//    <workload>-<rs-hash|timestamp>-<5-char-pod-hash>
+	if n >= 3 && isPairedPodSuffix(last) && isReplicaSetOrCronHash(components[n-2]) {
+		return strings.Join(components[:n-2], "-")
 	}
-	// If nothing was trimmed, at least remove the last part, most probably garbage
-	// (In fact, pod names tend to end with a 5 char hash using the whole alphabet)
-	if len(newComponents) == len(components) {
-		newComponents = newComponents[:len(newComponents)-1]
+
+	// 2. StatefulSet: <workload>-<ordinal> (e.g. "vihren-0", "xdr-st-12345-kafka-2")
+	if isStatefulSetOrdinal(last) {
+		return strings.Join(components[:n-1], "-")
 	}
-	if len(newComponents) == 0 {
-		// nothing left, I give up
-		return name
+
+	// 3. DaemonSet / Job / ReplicaSet: <workload>-<5-char-safe-alnum-hash>
+	if isStandalonePodSuffix(last) {
+		return strings.Join(components[:n-1], "-")
 	}
-	return strings.Join(newComponents, "-")
+
+	// 4. Bare / static pod (no recognized controller suffix): keep intact.
+	return name
+}
+
+// parseK8sContainer parses Kubernetes container identifiers emitted by kubelet/Docker/CRI/gProfiler:
+//   - 6 parts: k8s_<container>_<pod>_<namespace>_<uid>_<restartCount>
+//   - 5 parts: k8s_<container>_<pod>_<namespace>_<uid>
+//   - 4 parts: k8s_<container>_<pod>_<namespace>
+//
+// Parsing from the right allows <container> itself to contain underscores.
+func parseK8sContainer(rawContainer string) (container, pod, namespace string, ok bool) {
+	if !strings.HasPrefix(rawContainer, "k8s_") {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(rawContainer, "k8s_")
+	parts := strings.Split(rest, "_")
+	if len(parts) < 3 {
+		return "", "", "", false
+	}
+
+	// Trim optional trailing <restartCount> and <uid> from the right.
+	end := len(parts)
+	if end >= 5 && isDecimal(parts[end-1]) && isK8sUID(parts[end-2]) {
+		end -= 2
+	} else if end >= 4 && isK8sUID(parts[end-1]) {
+		end -= 1
+	} else if end == 5 && isDecimal(parts[end-1]) {
+		// Fallback for non-UUID pod UIDs (e.g. custom/test UIDs in standard 6-part format:
+		// k8s_<container>_<pod>_<namespace>_<uid>_<attempt> -> 5 parts after trimming "k8s_").
+		end -= 2
+	}
+
+	if end < 3 {
+		return "", "", "", false
+	}
+
+	namespace = parts[end-1]
+	pod = parts[end-2]
+	container = strings.Join(parts[:end-2], "_")
+	if container == "" || pod == "" || namespace == "" {
+		return "", "", "", false
+	}
+	return container, pod, namespace, true
 }
 
 // ContainerAndK8sName parses Kubernetes and ECS container identifiers, returning
-// (containerName, k8sEnvName).
-func ContainerAndK8sName(rawContainer string) (string, string) {
-	if strings.HasPrefix(rawContainer, "k8s_") {
-		parts := strings.SplitN(rawContainer, "_", 6)
-		if len(parts) != 6 {
-			return rawContainer, ""
-		}
-		stripped := stripPodName(parts[2])
-		if strings.HasPrefix(stripped, "kube-proxy-") {
-			stripped = "kube-proxy"
-		}
-		//part[3] is the namespace. We concatenate it to the Container and to the K8sName
-		return fmt.Sprintf("%s_%s_%s", parts[1], stripped, parts[3]), fmt.Sprintf("%s_%s", stripped, parts[3])
+// (containerName, workloadName, namespace).
+//
+// For Kubernetes containers, workloadName is formatted as "<namespace>/<workload>"
+// and containerName as "<namespace>/<workload>/<container>".
+func ContainerAndK8sName(rawContainer string) (string, string, string) {
+	if container, pod, namespace, ok := parseK8sContainer(rawContainer); ok {
+		workload := stripPodName(pod)
+		envName := fmt.Sprintf("%s/%s", namespace, workload)
+		return fmt.Sprintf("%s/%s", envName, container), envName, namespace
 	}
+
 	if strings.HasPrefix(rawContainer, "ecs-") {
 		// strip the "ecs-" prefix and "-hash" suffix
 		rest := strings.TrimPrefix(rawContainer, "ecs-")
 		parts := strings.Split(rest, "-")
 		if len(parts) == 1 {
-			return rawContainer, parts[0]
+			return rawContainer, parts[0], ""
 		}
 		parts = parts[:len(parts)-1]
 		// we strip the revision number (equivalent to stripping the replicaset hash)
-		lastIndex := 0
+		lastIndex := -1
 		for index, containerPart := range parts {
-			_, err := strconv.Atoi(containerPart)
-			if err == nil {
+			if _, err := strconv.Atoi(containerPart); err == nil {
 				lastIndex = index
 				break
 			}
 		}
+		if lastIndex <= 0 {
+			family := strings.Join(parts, "-")
+			return rawContainer, family, ""
+		}
 		taskFamily := strings.Join(parts[:lastIndex], "-")
 		name := strings.Join(parts[lastIndex+1:], "-") // what's left is the name
-		return fmt.Sprintf("%s_%s", name, taskFamily), taskFamily
+		if name == "" {
+			return taskFamily, taskFamily, ""
+		}
+		return fmt.Sprintf("%s_%s", name, taskFamily), taskFamily, ""
 	}
-	return rawContainer, ""
+	return rawContainer, "", ""
 }

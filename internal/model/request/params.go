@@ -61,6 +61,7 @@ func (p *TimeRangeQuery) NormalizeTimeRange() {
 }
 
 type FiltersQuery struct {
+	Namespace     []string `form:"namespace"`
 	ContainerName []string `form:"container"`
 	HostName      []string `form:"hostname"`
 	InstanceType  []string `form:"instance_type"`
@@ -68,6 +69,7 @@ type FiltersQuery struct {
 }
 
 type RQLFilters struct {
+	Namespace     string `rql:"column=Namespace,filter"`
 	ContainerName string `rql:"column=ContainerName,filter"`
 	HostName      string `rql:"column=HostName,filter"`
 	InstanceType  string `rql:"column=InstanceType,filter"`
@@ -104,7 +106,7 @@ type QueryMetaQuery struct {
 	Filter       string `form:"filter"`
 	Resolution   string `form:"resolution,default=hour" binding:"oneof=none hour day raw"`
 	Interval     string `form:"interval"`
-	LookupTarget string `form:"lookup_for" binding:"required,oneof=container hostname instance_type workload time time_range instance_type_count samples profile_type function_timeline"`
+	LookupTarget string `form:"lookup_for" binding:"required,oneof=namespace container hostname instance_type workload time time_range instance_type_count samples profile_type function_timeline"`
 }
 
 func (p *QueryMetaQuery) FilterQuery() string {

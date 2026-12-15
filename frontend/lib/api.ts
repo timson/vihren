@@ -31,9 +31,10 @@ export const API = {
 } as const;
 
 export const META_TARGETS = [
-  { label: "Hostname", lookupFor: "hostname" },
-  { label: "Container", lookupFor: "container" },
+  { label: "Namespace", lookupFor: "namespace" },
   { label: "Workload", lookupFor: "workload" },
+  { label: "Container", lookupFor: "container" },
+  { label: "Hostname", lookupFor: "hostname" },
   { label: "Instance Type", lookupFor: "instance_type" }
 ] as const;
 

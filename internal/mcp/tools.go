@@ -52,6 +52,7 @@ type TimeRangeInput struct {
 }
 
 type FiltersInput struct {
+	Namespaces    []string `json:"namespaces,omitempty" jsonschema:"Optional list of Kubernetes namespaces to filter by."`
 	Hostnames     []string `json:"hostnames,omitempty" jsonschema:"Optional list of hostnames to filter by."`
 	Containers    []string `json:"containers,omitempty" jsonschema:"Optional list of container names to filter by."`
 	Workloads     []string `json:"workloads,omitempty" jsonschema:"Optional list of workload / container env names to filter by."`
@@ -60,6 +61,7 @@ type FiltersInput struct {
 
 func (f FiltersInput) toRequest() request.FiltersQuery {
 	return request.FiltersQuery{
+		Namespace:     f.Namespaces,
 		HostName:      f.Hostnames,
 		ContainerName: f.Containers,
 		Workload:      f.Workloads,
@@ -263,7 +265,7 @@ func registerProfileSummaryTool(s *mcp.Server, store Store) {
 
 type ListFilterValuesInput struct {
 	Service     string `json:"service" jsonschema:"Target service name (required)."`
-	Field       string `json:"field" jsonschema:"Filter dimension to list: hostname, container, workload, instance_type, or profile_type."`
+	Field       string `json:"field" jsonschema:"Filter dimension to list: namespace, hostname, container, workload, instance_type, or profile_type."`
 	ProfileType string `json:"profile_type,omitempty" jsonschema:"Profile type scope (default: cpu). Ignored when field=profile_type."`
 	TimeRangeInput
 	FiltersInput
@@ -289,6 +291,7 @@ func registerFilterValuesTool(s *mcp.Server, store Store) {
 		}
 		field := strings.ToLower(strings.TrimSpace(in.Field))
 		colMap := map[string]string{
+			"namespace":     "Namespace",
 			"hostname":      "HostName",
 			"container":     "ContainerName",
 			"workload":      "ContainerEnvName",
@@ -312,7 +315,7 @@ func registerFilterValuesTool(s *mcp.Server, store Store) {
 		} else if col, ok := colMap[field]; ok {
 			values, err = store.FetchFieldValues(ctx, col, q, "")
 		} else {
-			return nil, ListFilterValuesOutput{}, fmt.Errorf("unsupported field %q: expected hostname, container, workload, instance_type, or profile_type", in.Field)
+			return nil, ListFilterValuesOutput{}, fmt.Errorf("unsupported field %q: expected namespace, hostname, container, workload, instance_type, or profile_type", in.Field)
 		}
 		if err != nil {
 			return nil, ListFilterValuesOutput{}, err

@@ -17,7 +17,7 @@ jobs:
           go-version-file: go.mod
       - name: Install libchdb
         run: |
-          curl -sL -o libchdb.tar.gz https://github.com/chdb-io/chdb/releases/download/v4.0.2/linux-x86_64-libchdb.tar.gz
+          curl -sL -o libchdb.tar.gz https://github.com/chdb-io/chdb-core/releases/download/v26.11.1/linux-x86_64-libchdb.tar.gz
           tar xzf libchdb.tar.gz
           sudo cp libchdb.so /usr/lib/
           sudo ldconfig
@@ -37,7 +37,7 @@ jobs:
           go-version-file: go.mod
       - name: Install libchdb
         run: |
-          curl -sL -o libchdb.tar.gz https://github.com/chdb-io/chdb/releases/download/v4.0.2/linux-x86_64-libchdb.tar.gz
+          curl -sL -o libchdb.tar.gz https://github.com/chdb-io/chdb-core/releases/download/v26.11.1/linux-x86_64-libchdb.tar.gz
           tar xzf libchdb.tar.gz
           sudo cp libchdb.so /usr/lib/
           sudo ldconfig

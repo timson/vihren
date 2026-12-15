@@ -17,6 +17,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -96,8 +98,39 @@ func (s *Server) Router() *gin.Engine {
 }
 
 func (s *Server) Run(port int) error {
-	log.WithField("port", port).Info("starting server")
-	return s.Router().Run(fmt.Sprintf("0.0.0.0:%d", port))
+	return s.RunWithContext(context.Background(), port)
+}
+
+func (s *Server) RunWithContext(ctx context.Context, port int) error {
+	httpSrv := &http.Server{
+		Addr:              fmt.Sprintf("0.0.0.0:%d", port),
+		Handler:           s.Router(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.WithField("port", port).Info("starting server")
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		log.Info("shutting down HTTP server")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("http server shutdown: %w", err)
+		}
+		return <-errCh
+	}
 }
 
 func requestLogger() gin.HandlerFunc {

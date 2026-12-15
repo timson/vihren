@@ -23,6 +23,7 @@ type StackRecord struct {
 	Service          string
 	ProfileType      string
 	InstanceType     string
+	Namespace        string
 	ContainerEnvName string
 	HostName         string
 	ContainerName    string

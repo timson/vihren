@@ -24,23 +24,116 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"vihren/internal/config"
 
-	_ "github.com/chdb-io/chdb-go/chdb/driver"
+	_ "github.com/chdb-io/chdb-go/v2/chdb/driver"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
-	StacksTable      = "flamedb.samples_in"
-	StacksQueryTable = "flamedb.samples"
-	MetricsTable     = "flamedb.metrics"
-	SchemaFile       = "sql/create_ch_schema.sql"
+	StacksTable        = "flamedb.samples_in"
+	StacksQueryTable   = "flamedb.samples"
+	NamesTable         = "flamedb.samples_name"
+	MetricsTable       = "flamedb.metrics"
+	SchemaFile         = "sql/create_ch_schema.sql"
+	maxStacksPerInsert = 5000
+	maxWriteRetries    = 3
+	maxSeenNameEntries = 500_000
 )
 
+type nameCacheKey struct {
+	day     string
+	service string
+	hash    int64
+}
+
+type frameNameRow struct {
+	day     time.Time
+	service string
+	hash    int64
+	name    string
+}
+
+// dailyNameCache deduplicates (utcDay, service, callStackHash) writes to flamedb.samples_name
+// so each frame name is inserted at most once per day instead of every 10-second flush.
+type dailyNameCache struct {
+	mu      sync.Mutex
+	curDay  string
+	entries map[nameCacheKey]struct{}
+}
+
+func newDailyNameCache() *dailyNameCache {
+	return &dailyNameCache{
+		entries: make(map[nameCacheKey]struct{}, 16384),
+	}
+}
+
+func (c *dailyNameCache) filterUnseen(rows []StackRecord) []frameNameRow {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var unseen []frameNameRow
+	batchSeen := make(map[nameCacheKey]struct{}, min(len(rows), 4096))
+
+	for _, r := range rows {
+		if r.CallStackName == "" {
+			continue
+		}
+		dayTime := r.Timestamp.UTC().Truncate(24 * time.Hour)
+		dayStr := dayTime.Format("20060102")
+
+		// Reset cache on UTC day advance or when cap is reached to bound RAM usage.
+		if c.curDay == "" {
+			c.curDay = dayStr
+		} else if dayStr > c.curDay || len(c.entries) >= maxSeenNameEntries {
+			c.curDay = dayStr
+			c.entries = make(map[nameCacheKey]struct{}, 16384)
+		}
+
+		key := nameCacheKey{day: dayStr, service: r.Service, hash: r.CallStackHash}
+		if _, ok := c.entries[key]; ok {
+			continue
+		}
+		if _, ok := batchSeen[key]; ok {
+			continue
+		}
+		batchSeen[key] = struct{}{}
+		unseen = append(unseen, frameNameRow{
+			day:     dayTime,
+			service: r.Service,
+			hash:    r.CallStackHash,
+			name:    r.CallStackName,
+		})
+	}
+	return unseen
+}
+
+func (c *dailyNameCache) markSeen(rows []frameNameRow) {
+	if len(rows) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range rows {
+		if len(c.entries) >= maxSeenNameEntries {
+			return
+		}
+		c.entries[nameCacheKey{
+			day:     r.day.UTC().Format("20060102"),
+			service: r.service,
+			hash:    r.hash,
+		}] = struct{}{}
+	}
+}
+
 type ChDBClient struct {
-	client *sql.DB
-	config config.ChDBConfig
+	client      *sql.DB
+	config      config.ChDBConfig
+	nameCache   *dailyNameCache
+	housekeepMu sync.Mutex
+	lastOptDay  string
 }
 
 func NewChDBClient(cfg config.ChDBConfig) (*ChDBClient, error) {
@@ -58,6 +151,19 @@ func NewChDBClient(cfg config.ChDBConfig) (*ChDBClient, error) {
 }
 
 func NewChDBClientWithSchema(cfg config.ChDBConfig, schemaPath string) (*ChDBClient, error) {
+	if cfg.RetentionRawDays <= 0 {
+		cfg.RetentionRawDays = 3
+	}
+	if cfg.RetentionDays <= 0 {
+		cfg.RetentionDays = 14
+	}
+	if cfg.WriteBatchSize <= 0 {
+		cfg.WriteBatchSize = 100_000
+	}
+	if cfg.FlushEvery <= 0 {
+		cfg.FlushEvery = 10 * time.Second
+	}
+
 	db, err := sql.Open("chdb", "session="+cfg.Filename)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open chdb: %w", err)
@@ -68,282 +174,70 @@ func NewChDBClientWithSchema(cfg config.ChDBConfig, schemaPath string) (*ChDBCli
 		return nil, fmt.Errorf("failed to read schema file: %w", err)
 	}
 
-	// Migrate existing legacy tables BEFORE applying sqlSchema so CREATE MATERIALIZED VIEW
-	// IF NOT EXISTS statements referencing newly added columns (ProfileType) validate cleanly.
-	if err := migrateSchema(db); err != nil {
-		return nil, fmt.Errorf("failed to migrate existing schema: %w", err)
+	if err := ensureSchemaV2(db); err != nil {
+		return nil, fmt.Errorf("failed to check schema version: %w", err)
 	}
 
-	_, err = db.Exec(string(sqlSchema))
-	if err != nil {
+	if _, err = db.Exec(string(sqlSchema)); err != nil {
 		return nil, fmt.Errorf("failed to create schema: %w", err)
 	}
 
 	log.WithFields(log.Fields{
-		"session": cfg.Filename,
-		"schema":  schemaPath,
+		"session":            cfg.Filename,
+		"schema":             schemaPath,
+		"retention_raw_days": cfg.RetentionRawDays,
+		"retention_days":     cfg.RetentionDays,
 	}).Info("chdb init")
 
 	return &ChDBClient{
-		client: db,
-		config: cfg,
+		client:    db,
+		config:    cfg,
+		nameCache: newDailyNameCache(),
 	}, nil
 }
 
-// migrateSchema performs non-destructive in-place migrations for existing ClickHouse
-// databases created before ProfileType, UInt64 NumSamples, and ExtMetrics existed.
-// It is a no-op on fresh databases where tables do not yet exist.
-func migrateSchema(db *sql.DB) error {
-	// 1. Ensure existing samples_in (ENGINE = Null) has ProfileType and UInt64 NumSamples.
-	hasSamplesIn, err := tableExists(db, "samples_in")
-	if err != nil {
-		return err
+// ensureSchemaV2 detects pre-v2 legacy flamedb tables (missing Namespace column) and resets
+// flamedb cleanly so Schema v2 (reordered ORDER BY keys, codecs, direct samples_in MV fan-out)
+// initializes without legacy migration conflicts.
+func ensureSchemaV2(db *sql.DB) error {
+	var hasSamples uint64
+	if err := db.QueryRow(
+		`SELECT count() FROM system.tables WHERE database = 'flamedb' AND name = 'samples'`,
+	).Scan(&hasSamples); err != nil {
+		return fmt.Errorf("check samples table: %w", err)
 	}
-	if hasSamplesIn {
-		hasProfileTypeIn, err := tableHasColumn(db, "samples_in", "ProfileType")
-		if err != nil {
-			return err
-		}
-		numSamplesTypeIn, err := tableColumnType(db, "samples_in", "NumSamples")
-		if err != nil {
-			return err
-		}
-		if !hasProfileTypeIn || numSamplesTypeIn != "UInt64" {
-			if _, err := db.Exec(`DROP TABLE IF EXISTS flamedb.samples_in`); err != nil {
-				return fmt.Errorf("drop legacy samples_in: %w", err)
-			}
-			if _, err := db.Exec(`
-CREATE TABLE flamedb.samples_in
-(
-    Timestamp        DateTime('UTC'),
-    Service          LowCardinality(String),
-    ProfileType      LowCardinality(String) DEFAULT 'cpu',
-    InstanceType     LowCardinality(String),
-    ContainerEnvName LowCardinality(String),
-    HostName         LowCardinality(String),
-    ContainerName    LowCardinality(String),
-    NumSamples       UInt64,
-    CallStackHash    Int64,
-    CallStackName    String,
-    CallStackParent  Int64
-)
-ENGINE = Null()`); err != nil {
-				return fmt.Errorf("recreate samples_in: %w", err)
-			}
-			log.Info("migrated flamedb.samples_in to include ProfileType and UInt64 NumSamples")
-		}
+	if hasSamples == 0 {
+		return nil
 	}
 
-	// 2. Widen NumSamples on existing flamedb.samples from UInt32 -> UInt64 if needed.
-	hasSamples, err := tableExists(db, "samples")
-	if err != nil {
-		return err
+	var hasNamespace uint64
+	if err := db.QueryRow(
+		`SELECT count() FROM system.columns WHERE database = 'flamedb' AND table = 'samples' AND name = 'Namespace'`,
+	).Scan(&hasNamespace); err != nil {
+		return fmt.Errorf("check Namespace column: %w", err)
 	}
-	if hasSamples {
-		numSamplesType, err := tableColumnType(db, "samples", "NumSamples")
-		if err != nil {
-			return err
-		}
-		if numSamplesType != "" && numSamplesType != "UInt64" {
-			if _, err := db.Exec(`ALTER TABLE flamedb.samples MODIFY COLUMN NumSamples UInt64`); err != nil {
-				return fmt.Errorf("widen samples.NumSamples: %w", err)
-			}
-			log.WithField("previous_type", numSamplesType).Info("migrated flamedb.samples.NumSamples to UInt64")
-		}
+	if hasNamespace > 0 {
+		return nil
 	}
 
-	// 3. Add ProfileType column (DEFAULT 'cpu') and extend ORDER BY on existing MergeTree / SummingMergeTree tables
-	// so CPU samples and off-CPU microseconds are never merged/summed together.
-	type tableOrderMigration struct {
-		table   string
-		orderBy string
+	log.Warn("detected legacy v1 ClickHouse schema without Namespace; recreating flamedb cleanly for Schema v2")
+	if _, err := db.Exec(`DROP DATABASE IF EXISTS flamedb`); err != nil {
+		return fmt.Errorf("drop legacy flamedb: %w", err)
 	}
-	profileTypeTables := []tableOrderMigration{
-		{table: "samples", orderBy: "(Service, InstanceType, ContainerEnvName, HostName, Timestamp, ProfileType)"},
-		{table: "samples_1hour_all", orderBy: "(Service, Timestamp, CallStackHash, CallStackParent, ProfileType)"},
-		{table: "samples_1hour", orderBy: "(Service, ContainerEnvName, InstanceType, HostName, ContainerName, Timestamp, CallStackHash, CallStackParent, ProfileType)"},
-		{table: "samples_1day_all", orderBy: "(Service, Timestamp, CallStackHash, CallStackParent, ProfileType)"},
-		{table: "samples_1day", orderBy: "(Service, ContainerEnvName, InstanceType, HostName, ContainerName, Timestamp, CallStackHash, CallStackParent, ProfileType)"},
-		{table: "samples_1min", orderBy: "(Service, ContainerEnvName, InstanceType, ContainerName, HostName, Timestamp, ProfileType)"},
-	}
-
-	for _, m := range profileTypeTables {
-		exists, err := tableExists(db, m.table)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			continue
-		}
-		hasCol, err := tableHasColumn(db, m.table, "ProfileType")
-		if err != nil {
-			return err
-		}
-		if !hasCol {
-			// ClickHouse forbids adding a column with a DEFAULT expression directly to ORDER BY,
-			// so add ProfileType without a DEFAULT first (extending ORDER BY so SummingMergeTree
-			// never merges cpu and offcpu rows), then set DEFAULT 'cpu' for future inserts.
-			// Legacy rows with empty ProfileType ('') are treated as 'cpu' at query time.
-			stmt := fmt.Sprintf(
-				`ALTER TABLE flamedb.%s ADD COLUMN IF NOT EXISTS ProfileType LowCardinality(String), MODIFY ORDER BY %s`,
-				m.table, m.orderBy,
-			)
-			if _, err := db.Exec(stmt); err != nil {
-				return fmt.Errorf("migrate %s with ProfileType and ORDER BY: %w", m.table, err)
-			}
-			setDefault := fmt.Sprintf(
-				`ALTER TABLE flamedb.%s MODIFY COLUMN ProfileType LowCardinality(String) DEFAULT 'cpu'`,
-				m.table,
-			)
-			if _, err := db.Exec(setDefault); err != nil {
-				log.WithError(err).WithField("table", m.table).Warn("could not set DEFAULT 'cpu' on ProfileType")
-			}
-			log.WithField("table", m.table).Info("migrated table with ProfileType column and ORDER BY")
-		}
-	}
-
-	// 4. Add ExtMetrics column on existing flamedb.metrics if missing.
-	hasMetrics, err := tableExists(db, "metrics")
-	if err != nil {
-		return err
-	}
-	if hasMetrics {
-		hasExtMetrics, err := tableHasColumn(db, "metrics", "ExtMetrics")
-		if err != nil {
-			return err
-		}
-		if !hasExtMetrics {
-			if _, err := db.Exec(`ALTER TABLE flamedb.metrics ADD COLUMN IF NOT EXISTS ExtMetrics Map(LowCardinality(String), Float64) DEFAULT map()`); err != nil {
-				return fmt.Errorf("add ExtMetrics to flamedb.metrics: %w", err)
-			}
-			log.Info("migrated flamedb.metrics to include ExtMetrics")
-		}
-	}
-
-	// 5. Recreate existing materialized views (non-destructive; all MVs use TO <table>) if their
-	// definition does not yet project/group by ProfileType.
-	mvDefs := []struct {
-		name string
-		ddl  string
-	}{
-		{
-			name: "samples_mv",
-			ddl: `CREATE MATERIALIZED VIEW flamedb.samples_mv TO flamedb.samples AS
-SELECT Timestamp, Service, ProfileType, InstanceType, ContainerEnvName, HostName, ContainerName, NumSamples, CallStackHash, CallStackParent
-FROM flamedb.samples_in`,
-		},
-		{
-			name: "samples_1hour_all_mv",
-			ddl: `CREATE MATERIALIZED VIEW flamedb.samples_1hour_all_mv TO flamedb.samples_1hour_all AS
-SELECT toStartOfHour(Timestamp) AS Timestamp, Service, ProfileType, CallStackHash, CallStackParent, toInt64(sum(NumSamples)) AS NumSamples
-FROM flamedb.samples
-GROUP BY Service, ProfileType, CallStackHash, CallStackParent, Timestamp`,
-		},
-		{
-			name: "samples_1hour_mv",
-			ddl: `CREATE MATERIALIZED VIEW flamedb.samples_1hour_mv TO flamedb.samples_1hour AS
-SELECT toStartOfHour(Timestamp) AS Timestamp, Service, ProfileType, ContainerEnvName, InstanceType, HostName, ContainerName, CallStackHash, CallStackParent, toInt64(sum(NumSamples)) AS NumSamples
-FROM flamedb.samples
-GROUP BY Service, ProfileType, InstanceType, ContainerEnvName, HostName, ContainerName, CallStackHash, CallStackParent, Timestamp`,
-		},
-		{
-			name: "samples_1day_all_mv",
-			ddl: `CREATE MATERIALIZED VIEW flamedb.samples_1day_all_mv TO flamedb.samples_1day_all AS
-SELECT toStartOfDay(Timestamp) AS Timestamp, Service, ProfileType, CallStackHash, CallStackParent, toInt64(sum(NumSamples)) AS NumSamples
-FROM flamedb.samples
-GROUP BY Service, ProfileType, CallStackHash, CallStackParent, Timestamp`,
-		},
-		{
-			name: "samples_1day_mv",
-			ddl: `CREATE MATERIALIZED VIEW flamedb.samples_1day_mv TO flamedb.samples_1day AS
-SELECT toStartOfDay(Timestamp) AS Timestamp, Service, ProfileType, ContainerEnvName, InstanceType, HostName, ContainerName, CallStackHash, CallStackParent, toInt64(sum(NumSamples)) AS NumSamples
-FROM flamedb.samples
-GROUP BY Service, ProfileType, InstanceType, ContainerEnvName, HostName, ContainerName, CallStackHash, CallStackParent, Timestamp`,
-		},
-		{
-			name: "samples_1min_mv",
-			ddl: `CREATE MATERIALIZED VIEW flamedb.samples_1min_mv TO flamedb.samples_1min AS
-SELECT toStartOfMinute(Timestamp) AS Timestamp, Service, ProfileType, InstanceType, ContainerEnvName, HostName, ContainerName, toInt64(sum(NumSamples)) AS NumSamples
-FROM flamedb.samples
-WHERE CallStackParent = 0
-GROUP BY Service, ProfileType, InstanceType, ContainerEnvName, HostName, ContainerName, Timestamp`,
-		},
-	}
-
-	for _, mv := range mvDefs {
-		createSQL, err := tableCreateQuery(db, mv.name)
-		if err != nil {
-			return err
-		}
-		if createSQL != "" && !strings.Contains(createSQL, "ProfileType") {
-			if _, err := db.Exec(fmt.Sprintf(`DROP VIEW IF EXISTS flamedb.%s`, mv.name)); err != nil {
-				return fmt.Errorf("drop legacy view %s: %w", mv.name, err)
-			}
-			if _, err := db.Exec(mv.ddl); err != nil {
-				return fmt.Errorf("recreate view %s: %w", mv.name, err)
-			}
-			log.WithField("view", mv.name).Info("migrated materialized view with ProfileType")
-		}
-	}
-
 	return nil
 }
 
-func tableExists(db *sql.DB, table string) (bool, error) {
-	var cnt uint64
-	err := db.QueryRow(
-		`SELECT count() FROM system.tables WHERE database = 'flamedb' AND name = ?`,
-		table,
-	).Scan(&cnt)
-	if err != nil {
-		return false, fmt.Errorf("check table %s: %w", table, err)
-	}
-	return cnt > 0, nil
-}
-
-func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
-	var cnt uint64
-	err := db.QueryRow(
-		`SELECT count() FROM system.columns WHERE database = 'flamedb' AND table = ? AND name = ?`,
-		table, column,
-	).Scan(&cnt)
-	if err != nil {
-		return false, fmt.Errorf("check column %s.%s: %w", table, column, err)
-	}
-	return cnt > 0, nil
-}
-
-func tableColumnType(db *sql.DB, table, column string) (string, error) {
-	var colType string
-	err := db.QueryRow(
-		`SELECT type FROM system.columns WHERE database = 'flamedb' AND table = ? AND name = ?`,
-		table, column,
-	).Scan(&colType)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("check column type %s.%s: %w", table, column, err)
-	}
-	return colType, nil
-}
-
-func tableCreateQuery(db *sql.DB, table string) (string, error) {
-	var q string
-	err := db.QueryRow(
-		`SELECT create_table_query FROM system.tables WHERE database = 'flamedb' AND name = ?`,
-		table,
-	).Scan(&q)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("check create query %s: %w", table, err)
-	}
-	return q, nil
-}
-
 func (c *ChDBClient) InsertStacks(ctx context.Context, rows []StackRecord) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	unseenNames := c.nameCache.filterUnseen(rows)
+	if len(unseenNames) > 0 {
+		if err := insertFrameNames(ctx, c.client, unseenNames); err != nil {
+			return err
+		}
+		c.nameCache.markSeen(unseenNames)
+	}
 	return insertStacks(ctx, c.client, rows)
 }
 
@@ -380,13 +274,17 @@ func (c *ChDBClient) RunProfileWriter(ctx context.Context, in <-chan ProfileBloc
 		stacksCount := len(pendingStacks)
 		metricsCount := len(pendingMetrics)
 		if len(pendingStacks) > 0 {
-			if err := insertStacks(ctx, c.client, pendingStacks); err != nil {
-				log.WithError(err).Error("chdb writer insert stacks failed")
+			if err := retryWrite(ctx, "insert stacks", func() error {
+				return c.InsertStacks(ctx, pendingStacks)
+			}); err != nil {
+				log.WithError(err).WithField("dropped_stacks", stacksCount).Error("chdb writer insert stacks failed after retries")
 			}
 		}
 		if len(pendingMetrics) > 0 {
-			if err := insertMetrics(ctx, c.client, pendingMetrics); err != nil {
-				log.WithError(err).Error("chdb writer insert metrics failed")
+			if err := retryWrite(ctx, "insert metrics", func() error {
+				return insertMetrics(ctx, c.client, pendingMetrics)
+			}); err != nil {
+				log.WithError(err).WithField("dropped_metrics", metricsCount).Error("chdb writer insert metrics failed after retries")
 			}
 		}
 
@@ -433,12 +331,82 @@ func (c *ChDBClient) RunProfileWriter(ctx context.Context, in <-chan ProfileBloc
 	}
 }
 
+func retryWrite(ctx context.Context, op string, fn func() error) error {
+	var err error
+	backoff := 200 * time.Millisecond
+	for attempt := 1; attempt <= maxWriteRetries; attempt++ {
+		err = fn()
+		if err == nil {
+			return nil
+		}
+		if attempt == maxWriteRetries || ctx.Err() != nil {
+			return err
+		}
+		log.WithError(err).WithFields(log.Fields{
+			"op":      op,
+			"attempt": attempt,
+		}).Warn("chdb write failed, retrying")
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+	}
+	return err
+}
+
+func insertFrameNames(ctx context.Context, db *sql.DB, rows []frameNameRow) error {
+	for start := 0; start < len(rows); start += maxStacksPerInsert {
+		end := min(start+maxStacksPerInsert, len(rows))
+		if err := insertFrameNamesChunk(ctx, db, rows[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertFrameNamesChunk(ctx context.Context, db *sql.DB, rows []frameNameRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	const cols = "(Timestamp, Service, CallStackHash, CallStackName)"
+	var b strings.Builder
+	_, _ = fmt.Fprintf(&b, "INSERT INTO %s %s VALUES ", NamesTable, cols)
+
+	args := make([]any, 0, len(rows)*4)
+	for i, r := range rows {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?, ?, ?, ?)")
+		args = append(args, r.day.UTC().Truncate(24*time.Hour), r.service, r.hash, r.name)
+	}
+	_, err := db.ExecContext(ctx, b.String(), args...)
+	return err
+}
+
 func insertStacks(ctx context.Context, db *sql.DB, rows []StackRecord) error {
 	if len(rows) == 0 {
 		return nil
 	}
+	for start := 0; start < len(rows); start += maxStacksPerInsert {
+		end := min(start+maxStacksPerInsert, len(rows))
+		if err := insertStacksChunk(ctx, db, rows[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	const cols = "(Timestamp, Service, ProfileType, InstanceType, ContainerEnvName, HostName, ContainerName, NumSamples, CallStackHash, CallStackName, CallStackParent)"
+func insertStacksChunk(ctx context.Context, db *sql.DB, rows []StackRecord) error {
+	if len(rows) == 0 {
+		return nil
+	}
+
+	const cols = "(Timestamp, Service, ProfileType, InstanceType, Namespace, ContainerEnvName, HostName, ContainerName, NumSamples, CallStackHash, CallStackParent)"
 	var b strings.Builder
 	_, _ = fmt.Fprintf(&b, "INSERT INTO %s %s VALUES ", StacksTable, cols)
 
@@ -458,12 +426,12 @@ func insertStacks(ctx context.Context, db *sql.DB, rows []StackRecord) error {
 			r.Service,
 			pt,
 			r.InstanceType,
+			r.Namespace,
 			r.ContainerEnvName,
 			r.HostName,
 			r.ContainerName,
 			uint64(max(r.NumSamples, 0)),
 			r.CallStackHash,
-			r.CallStackName,
 			r.CallStackParent,
 		)
 	}
