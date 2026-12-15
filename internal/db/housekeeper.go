@@ -96,7 +96,7 @@ func (c *ChDBClient) RunHousekeepingOnce(ctx context.Context, now time.Time) err
 				continue
 			}
 			if partID < cutoff {
-				stmt := fmt.Sprintf("ALTER TABLE flamedb.%s DROP PARTITION '%s'", p.table, partID)
+				stmt := fmt.Sprintf("ALTER TABLE flamedb.%s DROP PARTITION '%s' SETTINGS alter_sync = 2", p.table, partID)
 				if _, err := c.client.ExecContext(ctx, stmt); err != nil {
 					log.WithError(err).WithFields(log.Fields{
 						"table":     p.table,

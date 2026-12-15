@@ -579,7 +579,7 @@ func (c *ChDBClient) GetTopFrames(ctx context.Context, params request.FlameGraph
 	var mu sync.Mutex
 
 	graph := flamegraph.NewGraph()
-	timeRanges, err := BuildChunks(params.StartTime, params.EndTime, params.Resolution)
+	timeRanges, err := BuildChunksWithRawCutoff(params.StartTime, params.EndTime, params.Resolution, c.rawRetentionCutoff(time.Now()))
 	if err != nil {
 		return nil, err
 	}
@@ -688,12 +688,13 @@ func (c *ChDBClient) GetTopFrames(ctx context.Context, params request.FlameGraph
 func (c *ChDBClient) FetchInstanceTypeCount(ctx context.Context, params request.QueryMetaQuery,
 	filterQuery string) ([]response.InstanceTypeCount, error) {
 	entry := log.WithField("service", params.Service)
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	query := sq.Select("InstanceType, COUNT(DISTINCT HostName) as InstanceCount").
 		From("flamedb.samples_1min").
 		Where(sq.Eq{"Service": params.Service}).
 		Where(profileTypeCondition(params.ProfileType)).
 		Where("InstanceType != ''").
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin).
 		GroupBy("InstanceType").
 		OrderBy("InstanceCount DESC")
 
@@ -712,11 +713,14 @@ func (c *ChDBClient) FetchFieldValues(ctx context.Context, field string, params 
 		"service": params.Service,
 		"field":   field,
 	})
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	qb := sq.Select(field).From("flamedb.samples_1min").
 		Where(sq.Eq{"Service": params.Service}).
 		Where(profileTypeCondition(params.ProfileType)).
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
-		GroupBy(field)
+		Where(fmt.Sprintf("%s != ''", field)).
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin).
+		GroupBy(field).
+		OrderBy(fmt.Sprintf("%s ASC", field))
 
 	entry.Debug(qb.ToSql())
 
@@ -731,10 +735,11 @@ func (c *ChDBClient) FetchFieldValues(ctx context.Context, field string, params 
 func (c *ChDBClient) FetchProfileTypes(ctx context.Context, params request.QueryMetaQuery,
 	filterQuery string) ([]string, error) {
 	entry := log.WithField("service", params.Service)
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	qb := sq.Select("DISTINCT if(ProfileType = '', 'cpu', ProfileType) AS ProfileType").
 		From("flamedb.samples_1min").
 		Where(sq.Eq{"Service": params.Service}).
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime)
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin)
 
 	_, qb = ApplyParams(qb, &params.FiltersQuery, filterQuery)
 
@@ -772,6 +777,17 @@ func minuteTableRange(start, end time.Time) (time.Time, time.Time) {
 	return s, e
 }
 
+// hourTableRange aligns a query window to flamedb.samples_1hour's 1-hour bucket timestamps
+// (toStartOfHour) so opening-hour samples are not dropped on non-hour-aligned windows.
+func hourTableRange(start, end time.Time) (time.Time, time.Time) {
+	s := start.UTC().Truncate(time.Hour)
+	e := end.UTC()
+	if !e.After(s) {
+		e = s.Add(time.Hour)
+	}
+	return s, e
+}
+
 func (c *ChDBClient) FetchSampleCount(ctx context.Context, params request.QueryMetaQuery,
 	filterQuery string) ([]response.SamplePoint, error) {
 	interval := resolveInterval(params.StartTime, params.EndTime, params.Interval)
@@ -800,12 +816,14 @@ func (c *ChDBClient) FetchMetricsGraph(ctx context.Context, params request.Metri
 	interval := resolveInterval(params.StartTime, params.EndTime, params.Interval)
 	percentile := float64(params.Percentile) / 100.0
 
-	inner := sq.
+	query := sq.
 		Select(
 			fmt.Sprintf("toStartOfInterval(Timestamp, INTERVAL %s) AS Datetime", interval),
-			"MAX(MemoryAverageUsedPercent) AS MaxMemory",
-			"MAX(CPUAverageUsedPercent) AS MaxCPU",
-			"groupArray(CPUAverageUsedPercent) AS CPUArray",
+			"ifNull(avg(CPUAverageUsedPercent), 0.0) AS AvgCPU",
+			"ifNull(max(CPUAverageUsedPercent), 0.0) AS MaxCPU",
+			"ifNull(avg(MemoryAverageUsedPercent), 0.0) AS AvgMemory",
+			"ifNull(max(MemoryAverageUsedPercent), 0.0) AS MaxMemory",
+			fmt.Sprintf("ifNull(quantile(%f)(MemoryAverageUsedPercent), 0.0) AS PercentileMemory", percentile),
 			"if(countIf(mapContains(ExtMetrics, 'psi.cpu.some')) > 0, avgIf(ExtMetrics['psi.cpu.some'], mapContains(ExtMetrics, 'psi.cpu.some')), -1.0) AS PsiCpuSome",
 			"if(countIf(mapContains(ExtMetrics, 'psi.io.some')) > 0, avgIf(ExtMetrics['psi.io.some'], mapContains(ExtMetrics, 'psi.io.some')), -1.0) AS PsiIoSome",
 			"if(countIf(mapContains(ExtMetrics, 'psi.io.full')) > 0, avgIf(ExtMetrics['psi.io.full'], mapContains(ExtMetrics, 'psi.io.full')), -1.0) AS PsiIoFull",
@@ -819,36 +837,12 @@ func (c *ChDBClient) FetchMetricsGraph(ctx context.Context, params request.Metri
 		OrderBy("Datetime ASC").
 		Suffix(fmt.Sprintf("WITH FILL STEP INTERVAL %s INTERPOLATE(PsiCpuSome AS -1.0, PsiIoSome AS -1.0, PsiIoFull AS -1.0, PsiMemSome AS -1.0, PsiMemFull AS -1.0)", interval))
 
-	if filterQuery != "" {
-		if clean := normalizeRawFilterExpr(filterQuery); clean != "" {
-			inner = inner.Where(sq.Expr(clean))
-		}
-	} else {
-		if len(params.HostName) > 0 {
-			inner = inner.Where(sq.Eq{"HostName": params.HostName})
-		}
-		if len(params.InstanceType) > 0 {
-			inner = inner.Where(sq.Eq{"InstanceType": params.InstanceType})
-		}
+	if metricsWhere := buildMetricsConditions(&request.FiltersQuery{
+		HostName:     params.HostName,
+		InstanceType: params.InstanceType,
+	}, filterQuery); metricsWhere != nil {
+		query = query.Where(metricsWhere)
 	}
-
-	query := sq.
-		Select(
-			"Datetime",
-			"if(empty(flatten(groupArray(CPUArray))), 0.0, arrayAvg(flatten(groupArray(CPUArray))))",
-			"MAX(MaxCPU)",
-			"AVG(MaxMemory)",
-			"MAX(MaxMemory)",
-			fmt.Sprintf("quantile(%f)(MaxMemory)", percentile),
-			"MAX(PsiCpuSome)",
-			"MAX(PsiIoSome)",
-			"MAX(PsiIoFull)",
-			"MAX(PsiMemSome)",
-			"MAX(PsiMemFull)",
-		).
-		FromSelect(inner, "t").
-		GroupBy("Datetime").
-		OrderBy("Datetime ASC")
 
 	return SelectAllSq[response.MetricsSummary](ctx, c.client, entry, query, func(rows *sql.Rows) (response.MetricsSummary, error) {
 		ms := response.MetricsSummary{}
@@ -908,21 +902,35 @@ func (c *ChDBClient) FetchSummaryStats(ctx context.Context, params request.Summa
 		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin)
 	_, samplesQuery = ApplyParams(samplesQuery, &params.FiltersQuery, filterQuery)
 
-	metricsQuery := sq.
+	metricsPerMin := sq.
 		Select(
-			"ifNull(avg(CPUAverageUsedPercent), 0) AS AvgCpu",
-			"ifNull(max(CPUAverageUsedPercent), 0) AS MaxCpu",
-			"ifNull(argMax(CPUAverageUsedPercent, Timestamp), 0) AS CurrentCpu",
-			"ifNull(avg(MemoryAverageUsedPercent), 0) AS AvgMemory",
-			"ifNull(max(MemoryAverageUsedPercent), 0) AS MaxMemory",
-			"ifNull(argMax(MemoryAverageUsedPercent, Timestamp), 0) AS CurrentMemory",
+			"toStartOfMinute(Timestamp) AS Minute",
+			"count() AS Cnt",
+			"sum(CPUAverageUsedPercent) AS SumCpu",
+			"avg(CPUAverageUsedPercent) AS MinuteAvgCpu",
+			"max(CPUAverageUsedPercent) AS MinuteMaxCpu",
+			"sum(MemoryAverageUsedPercent) AS SumMemory",
+			"avg(MemoryAverageUsedPercent) AS MinuteAvgMemory",
+			"max(MemoryAverageUsedPercent) AS MinuteMaxMemory",
 		).
 		From(MetricsTable).
 		Where(sq.Eq{"Service": params.Service}).
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime)
+		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
+		GroupBy("Minute")
 	if metricsWhere := buildMetricsConditions(&params.FiltersQuery, filterQuery); metricsWhere != nil {
-		metricsQuery = metricsQuery.Where(metricsWhere)
+		metricsPerMin = metricsPerMin.Where(metricsWhere)
 	}
+
+	metricsQuery := sq.
+		Select(
+			"ifNull(sum(SumCpu) / nullIf(sum(Cnt), 0), 0) AS AvgCpu",
+			"ifNull(max(MinuteMaxCpu), 0) AS MaxCpu",
+			"ifNull(argMax(MinuteAvgCpu, Minute), 0) AS CurrentCpu",
+			"ifNull(sum(SumMemory) / nullIf(sum(Cnt), 0), 0) AS AvgMemory",
+			"ifNull(max(MinuteMaxMemory), 0) AS MaxMemory",
+			"ifNull(argMax(MinuteAvgMemory, Minute), 0) AS CurrentMemory",
+		).
+		FromSelect(metricsPerMin, "m")
 
 	var samplesAgg, metricsAgg response.SummaryStats
 	var eg errgroup.Group
@@ -969,7 +977,11 @@ func (c *ChDBClient) FetchSummaryStats(ctx context.Context, params request.Summa
 
 func (c *ChDBClient) FetchServices(ctx context.Context, params request.ServicesQuery) ([]string, error) {
 	entry := log.WithFields(log.Fields{"start": params.StartTime, "end": params.EndTime})
-	qb := sq.Select("DISTINCT Service").From("flamedb.samples_1min").Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime)
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
+	qb := sq.Select("DISTINCT Service").
+		From("flamedb.samples_1min").
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin).
+		OrderBy("Service ASC")
 	return SelectAllSq[string](ctx, c.client, entry, qb, func(r *sql.Rows) (string, error) {
 		var s string
 		return s, r.Scan(&s)
@@ -1016,6 +1028,7 @@ func (c *ChDBClient) FetchServicesOverview(ctx context.Context, params request.S
 		MaxPsiMemory  float64
 	}
 
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	samplesQb := sq.Select(
 		"Service",
 		"toInt64(sumIf(NumSamples, ProfileType IN ('cpu', ''))) AS CPUSamples",
@@ -1025,24 +1038,41 @@ func (c *ChDBClient) FetchServicesOverview(ctx context.Context, params request.S
 		"max(Timestamp) AS LastSeen",
 	).
 		From("flamedb.samples_1min").
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin).
 		GroupBy("Service").
 		OrderBy("Service ASC")
 
-	metricsQb := sq.Select(
+	metricsPerMin := sq.Select(
 		"Service",
-		"ifNull(avg(CPUAverageUsedPercent), 0)",
-		"ifNull(max(CPUAverageUsedPercent), 0)",
-		"ifNull(argMax(CPUAverageUsedPercent, Timestamp), 0)",
-		"ifNull(avg(MemoryAverageUsedPercent), 0)",
-		"ifNull(max(MemoryAverageUsedPercent), 0)",
-		"ifNull(argMax(MemoryAverageUsedPercent, Timestamp), 0)",
-		"ifNull(maxIf(ExtMetrics['psi.cpu.some'], mapContains(ExtMetrics, 'psi.cpu.some')), 0)",
-		"ifNull(maxIf(ExtMetrics['psi.io.some'], mapContains(ExtMetrics, 'psi.io.some')), 0)",
-		"ifNull(maxIf(ExtMetrics['psi.memory.some'], mapContains(ExtMetrics, 'psi.memory.some')), 0)",
+		"toStartOfMinute(Timestamp) AS Minute",
+		"count() AS Cnt",
+		"sum(CPUAverageUsedPercent) AS SumCpu",
+		"avg(CPUAverageUsedPercent) AS MinuteAvgCpu",
+		"max(CPUAverageUsedPercent) AS MinuteMaxCpu",
+		"sum(MemoryAverageUsedPercent) AS SumMemory",
+		"avg(MemoryAverageUsedPercent) AS MinuteAvgMemory",
+		"max(MemoryAverageUsedPercent) AS MinuteMaxMemory",
+		"ifNull(maxIf(ExtMetrics['psi.cpu.some'], mapContains(ExtMetrics, 'psi.cpu.some')), 0) AS MinuteMaxPsiCpu",
+		"ifNull(maxIf(ExtMetrics['psi.io.some'], mapContains(ExtMetrics, 'psi.io.some')), 0) AS MinuteMaxPsiIo",
+		"ifNull(maxIf(ExtMetrics['psi.memory.some'], mapContains(ExtMetrics, 'psi.memory.some')), 0) AS MinuteMaxPsiMemory",
 	).
 		From(MetricsTable).
 		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
+		GroupBy("Service", "Minute")
+
+	metricsQb := sq.Select(
+		"Service",
+		"ifNull(sum(SumCpu) / nullIf(sum(Cnt), 0), 0)",
+		"ifNull(max(MinuteMaxCpu), 0)",
+		"ifNull(argMax(MinuteAvgCpu, Minute), 0)",
+		"ifNull(sum(SumMemory) / nullIf(sum(Cnt), 0), 0)",
+		"ifNull(max(MinuteMaxMemory), 0)",
+		"ifNull(argMax(MinuteAvgMemory, Minute), 0)",
+		"ifNull(max(MinuteMaxPsiCpu), 0)",
+		"ifNull(max(MinuteMaxPsiIo), 0)",
+		"ifNull(max(MinuteMaxPsiMemory), 0)",
+	).
+		FromSelect(metricsPerMin, "m").
 		GroupBy("Service")
 
 	var (
@@ -1138,13 +1168,26 @@ func (c *ChDBClient) FetchFunctionTimeline(ctx context.Context, params request.Q
 		"service":  params.Service,
 		"function": fnName,
 	})
+	useHourly := params.EndTime.Sub(params.StartTime) > 24*time.Hour ||
+		params.StartTime.Before(c.rawRetentionCutoff(time.Now()))
+
 	interval := resolveInterval(params.StartTime, params.EndTime, params.Interval)
-	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(interval)), "second") {
+	lowerInterval := strings.ToLower(strings.TrimSpace(interval))
+	if useHourly && (strings.HasSuffix(lowerInterval, "second") || strings.HasSuffix(lowerInterval, "minute")) {
+		// flamedb.samples_1hour has 1-hour resolution; align numerator and denominator to >=1 hour.
+		interval = "1 hour"
+	} else if strings.HasSuffix(lowerInterval, "second") {
 		// flamedb.samples_1min has 1-minute resolution; align numerator and denominator to >=1 minute.
 		interval = "1 minute"
 	}
 	totalsParams := params
 	totalsParams.Interval = interval
+	queryStart, queryEnd := params.StartTime, params.EndTime
+	if useHourly {
+		queryStart, queryEnd = hourTableRange(params.StartTime, params.EndTime)
+		totalsParams.StartTime = queryStart
+		totalsParams.EndTime = queryEnd
+	}
 	startDay, endDay := frameNamesTimeRange(params.StartTime, params.EndTime)
 
 	// 1. Resolve matching CallStackHash values for this function name (including gProfiler suffixes like _[k], _[p]).
@@ -1179,25 +1222,31 @@ func (c *ChDBClient) FetchFunctionTimeline(ctx context.Context, params request.Q
 	if len(hashes) > 0 {
 		tablePrefix, conds := BuildConditionsSq(&params.FiltersQuery, filterQuery)
 		sourceTable := StacksQueryTable
-		if params.EndTime.Sub(params.StartTime) > 24*time.Hour {
+		if useHourly {
 			sourceTable = getTableName("1hour", tablePrefix)
 		}
 
-		// Split into batches to avoid oversized IN clauses while excluding direct recursive children
-		// (CallStackParent NOT IN batch) where possible.
+		// Split into batches to avoid oversized IN clauses while excluding recursive children
+		// across the full hash set when bounded.
+		const maxGlobalParentExclude = 16384
 		batches := splitHashBatches(hashes, frameHashBatchSize)
 		for _, hashBatch := range batches {
 			batch := hashBatch
+			parentExclude := batch
+			if len(hashes) <= maxGlobalParentExclude {
+				parentExclude = hashes
+			}
 			eg.Go(func() error {
 				qb := sq.Select(fmt.Sprintf("toStartOfInterval(Timestamp, INTERVAL %s) AS Datetime, toInt64(SUM(NumSamples))", interval)).
 					From(sourceTable).
 					Where(sq.Eq{"Service": params.Service}).
 					Where(profileTypeCondition(params.ProfileType)).
-					Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime).
+					Where("Timestamp >= ? AND Timestamp < ?", queryStart, queryEnd).
 					Where(sq.Eq{"CallStackHash": batch}).
-					Where(sq.NotEq{"CallStackParent": batch}).
+					Where(sq.NotEq{"CallStackParent": parentExclude}).
 					GroupBy("Datetime").
-					OrderBy("Datetime ASC")
+					OrderBy("Datetime ASC").
+					Suffix("SETTINGS max_query_size=4194304")
 				if conds != nil {
 					qb = qb.Where(conds)
 				}
@@ -1246,12 +1295,13 @@ func (c *ChDBClient) FetchFunctionTimeline(ctx context.Context, params request.Q
 func (c *ChDBClient) FetchSessionsCount(ctx context.Context, params request.SessionsCountQuery,
 	filterQuery string) (int, error) {
 	entry := log.WithFields(log.Fields{"start": params.StartTime, "end": params.EndTime, "service": params.Service})
+	startMin, endMin := minuteTableRange(params.StartTime, params.EndTime)
 	qb := sq.
 		Select("uniq(HostName, Timestamp)").
 		From("flamedb.samples_1min").
 		Where(sq.Eq{"Service": params.Service}).
 		Where(profileTypeCondition(params.ProfileType)).
-		Where("Timestamp BETWEEN ? AND ?", params.StartTime, params.EndTime)
+		Where("Timestamp >= ? AND Timestamp < ?", startMin, endMin)
 
 	_, qb = ApplyParams(qb, &params.FiltersQuery, filterQuery)
 
@@ -1295,19 +1345,30 @@ func (c *ChDBClient) FetchDBStatus(ctx context.Context) (response.DBStatus, erro
 		return response.DBStatus{}, err
 	}
 
-	timestampTables := make(map[string]struct{})
-	columnsQuery := sq.Select("table").
-		From("system.columns").
-		Where(sq.Eq{"database": "flamedb", "name": "Timestamp"}).
+	type partTimeBounds struct {
+		Table string
+		Min   sql.NullTime
+		Max   sql.NullTime
+	}
+	partsBounds := make(map[string]partTimeBounds)
+	partsQuery := sq.Select(
+		"table",
+		"min(min_time)",
+		"max(max_time)",
+	).
+		From("system.parts").
+		Where(sq.Eq{"database": "flamedb", "active": 1}).
+		Where("min_time > toDateTime(0)").
 		GroupBy("table")
 
-	columns, err := SelectAllSq[string](ctx, c.client, entry, columnsQuery, func(rows *sql.Rows) (string, error) {
-		var name string
-		return name, rows.Scan(&name)
+	partRows, err := SelectAllSq[partTimeBounds](ctx, c.client, entry, partsQuery, func(rows *sql.Rows) (partTimeBounds, error) {
+		var row partTimeBounds
+		err := rows.Scan(&row.Table, &row.Min, &row.Max)
+		return row, err
 	})
 	if err == nil {
-		for _, name := range columns {
-			timestampTables[name] = struct{}{}
+		for _, row := range partRows {
+			partsBounds[row.Table] = row
 		}
 	}
 
@@ -1341,29 +1402,15 @@ func (c *ChDBClient) FetchDBStatus(ctx context.Context) (response.DBStatus, erro
 			DataUncompressedHuman: formatBytes(dataUncompressed),
 			CompressionRatio:      compressionRatio,
 		}
-		if _, ok := timestampTables[tbl.Name]; ok {
-			minMaxQuery := sq.Select("min(Timestamp)", "max(Timestamp)").
-				From(fmt.Sprintf("flamedb.%s", tbl.Name))
-			minMax, queryErr := SelectOneSq[struct {
-				Min sql.NullTime
-				Max sql.NullTime
-			}](ctx, c.client, entry, minMaxQuery, func(rows *sql.Rows) (struct {
-				Min sql.NullTime
-				Max sql.NullTime
-			}, error) {
-				var out struct {
-					Min sql.NullTime
-					Max sql.NullTime
+		if rows > 0 {
+			if bounds, ok := partsBounds[tbl.Name]; ok {
+				if bounds.Min.Valid && bounds.Min.Time.Unix() > 0 {
+					t := bounds.Min.Time
+					tableStatus.MinTimestamp = &t
 				}
-				err := rows.Scan(&out.Min, &out.Max)
-				return out, err
-			})
-			if queryErr == nil {
-				if minMax.Min.Valid {
-					tableStatus.MinTimestamp = &minMax.Min.Time
-				}
-				if minMax.Max.Valid {
-					tableStatus.MaxTimestamp = &minMax.Max.Time
+				if bounds.Max.Valid && bounds.Max.Time.Unix() > 0 {
+					t := bounds.Max.Time
+					tableStatus.MaxTimestamp = &t
 				}
 			}
 		}

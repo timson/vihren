@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, ProfileType, toStartOfHour(Timestamp), Namespace, ContainerEnvName, HostName, ContainerName, Timestamp)
     TTL Timestamp + INTERVAL 3 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_mv
 TO flamedb.samples
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_name
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, Timestamp, CallStackHash)
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 -- Host metrics & Linux PSI pressure
 CREATE TABLE IF NOT EXISTS flamedb.metrics
@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS flamedb.metrics
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, toStartOfHour(Timestamp), HostName, InstanceType, Timestamp)
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 -- 1 hour aggregated (service-wide, across all hosts & containers)
 CREATE TABLE IF NOT EXISTS flamedb.samples_1hour_all
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1hour_all
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, ProfileType, Timestamp, CallStackHash, CallStackParent)
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1hour_all_mv
 TO flamedb.samples_1hour_all
@@ -152,7 +152,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1hour
         CallStackParent
     )
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1hour_mv
 TO flamedb.samples_1hour
@@ -196,7 +196,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1day_all
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, ProfileType, Timestamp, CallStackHash, CallStackParent)
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1day_all_mv
 TO flamedb.samples_1day_all
@@ -246,7 +246,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1day
         CallStackParent
     )
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1day_mv
 TO flamedb.samples_1day
@@ -293,7 +293,7 @@ CREATE TABLE IF NOT EXISTS flamedb.samples_1min
     PARTITION BY toYYYYMMDD(Timestamp)
     ORDER BY (Service, ProfileType, toStartOfHour(Timestamp), Namespace, ContainerEnvName, HostName, InstanceType, ContainerName, Timestamp)
     TTL Timestamp + INTERVAL 14 DAY
-    SETTINGS ttl_only_drop_parts = 1;
+    SETTINGS ttl_only_drop_parts = 1, old_parts_lifetime = 60;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS flamedb.samples_1min_mv
 TO flamedb.samples_1min

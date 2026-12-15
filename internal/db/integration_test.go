@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -108,6 +109,11 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("NewChDBClientWithSchema (v2 reset): %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+
+	// Verify DROP DATABASE ... SYNC left no orphaned dropped table metadata on disk.
+	if entries, err := os.ReadDir(filepath.Join(dbFile, "metadata_dropped")); err == nil && len(entries) > 0 {
+		t.Errorf("expected metadata_dropped to be empty after SYNC drop, found %d entries", len(entries))
+	}
 
 	ingestCollapsed(t, client, collapsedFile1, "web-api", ts)
 	ingestCollapsed(t, client, collapsedFile2, "web-api", ts)
@@ -612,6 +618,121 @@ k8s_alert-mgr_xdr-st-12345-alert-mgr-6d8f9b7k4p-9m4zr_xdr-st_550e8400-e29b-41d4-
 			if s == "expired-svc" || s == "epoch-svc" {
 				t.Errorf("expected housekeeper to drop partition for %q, still present in %v", s, allSvcs)
 			}
+		}
+	})
+
+	t.Run("MetricsMemoryStatsAndFleetCurrentAndStatusBounds", func(t *testing.T) {
+		svc := "metrics-accuracy-svc"
+		m1 := ts.Add(-2 * time.Minute).Truncate(time.Minute)
+		m2 := ts.Add(-1 * time.Minute).Truncate(time.Minute)
+
+		if err := client.InsertMetrics(ctx, []db.MetricRecord{
+			{Timestamp: m1.Add(5 * time.Second), Service: svc, InstanceType: "m5.large", HostName: "host-a", CPUAverageUsedPercent: 10, MemoryAverageUsedPercent: 20},
+			{Timestamp: m1.Add(15 * time.Second), Service: svc, InstanceType: "m5.large", HostName: "host-b", CPUAverageUsedPercent: 30, MemoryAverageUsedPercent: 80},
+			{Timestamp: m2.Add(5 * time.Second), Service: svc, InstanceType: "m5.large", HostName: "host-a", CPUAverageUsedPercent: 20, MemoryAverageUsedPercent: 40},
+			{Timestamp: m2.Add(25 * time.Second), Service: svc, InstanceType: "m5.large", HostName: "host-b", CPUAverageUsedPercent: 60, MemoryAverageUsedPercent: 80},
+		}); err != nil {
+			t.Fatalf("InsertMetrics: %v", err)
+		}
+
+		// Verify FetchMetricsGraph distinguishes AvgMemory from MaxMemory (and safely ignores Namespace in RQL).
+		pts, err := client.FetchMetricsGraph(ctx, request.MetricsSummaryQuery{
+			TimeRangeQuery: request.TimeRangeQuery{StartTime: m1, EndTime: m2.Add(time.Minute)},
+			Service:        svc,
+			Interval:       "1 minute",
+			Percentile:     95,
+		}, `Namespace = 'ignored-by-metrics'`)
+		if err != nil {
+			t.Fatalf("FetchMetricsGraph: %v", err)
+		}
+		if len(pts) < 2 {
+			t.Fatalf("expected >= 2 metric buckets, got %d", len(pts))
+		}
+		// Bucket 0 (m1): mem = [20, 80] => avg=50, max=80
+		if pts[0].AvgMemory < 49.9 || pts[0].AvgMemory > 50.1 {
+			t.Errorf("expected bucket 0 AvgMemory=50, got %.2f", pts[0].AvgMemory)
+		}
+		if pts[0].MaxMemory < 79.9 || pts[0].MaxMemory > 80.1 {
+			t.Errorf("expected bucket 0 MaxMemory=80, got %.2f", pts[0].MaxMemory)
+		}
+		if pts[0].AvgMemory == pts[0].MaxMemory {
+			t.Errorf("AvgMemory (%.2f) must not equal MaxMemory (%.2f)", pts[0].AvgMemory, pts[0].MaxMemory)
+		}
+
+		// Verify FetchSummaryStats computes fleet-average CurrentCpu across all hosts in latest minute (m2: avg(20,60)=40).
+		summary, err := client.FetchSummaryStats(ctx, request.SummaryQuery{
+			TimeRangeQuery: request.TimeRangeQuery{StartTime: m1, EndTime: m2.Add(time.Minute)},
+			Service:        svc,
+		}, "")
+		if err != nil {
+			t.Fatalf("FetchSummaryStats: %v", err)
+		}
+		if summary.CurrentCpu < 39.9 || summary.CurrentCpu > 40.1 {
+			t.Errorf("expected fleet CurrentCpu=40, got %.2f", summary.CurrentCpu)
+		}
+		if summary.CurrentMemory < 59.9 || summary.CurrentMemory > 60.1 {
+			t.Errorf("expected fleet CurrentMemory=60, got %.2f", summary.CurrentMemory)
+		}
+
+		// Verify FetchFieldValues filters out empty strings and sorts ascending.
+		if err := client.InsertStacks(ctx, []db.StackRecord{
+			{Timestamp: m2, Service: svc, ProfileType: "cpu", HostName: "host-b", Namespace: "", NumSamples: 5, CallStackHash: 7001, CallStackName: "fn_a", CallStackParent: 0},
+			{Timestamp: m2, Service: svc, ProfileType: "cpu", HostName: "host-a", Namespace: "z-ns", NumSamples: 5, CallStackHash: 7001, CallStackName: "fn_a", CallStackParent: 0},
+			{Timestamp: m2, Service: svc, ProfileType: "cpu", HostName: "host-a", Namespace: "a-ns", NumSamples: 5, CallStackHash: 7001, CallStackName: "fn_a", CallStackParent: 0},
+		}); err != nil {
+			t.Fatalf("InsertStacks field values: %v", err)
+		}
+		namespaces, err := client.FetchFieldValues(ctx, "Namespace", request.QueryMetaQuery{
+			TimeRangeQuery: request.TimeRangeQuery{StartTime: m2.Add(15 * time.Second), EndTime: m2.Add(45 * time.Second)},
+			Service:        svc,
+		}, "")
+		if err != nil {
+			t.Fatalf("FetchFieldValues: %v", err)
+		}
+		if len(namespaces) != 2 || namespaces[0] != "a-ns" || namespaces[1] != "z-ns" {
+			t.Errorf("expected sorted non-empty namespaces [a-ns z-ns], got %v", namespaces)
+		}
+
+		// Verify FetchDBStatus uses system.parts min/max and never returns 1970-01-01.
+		dbStatus, err := client.FetchDBStatus(ctx)
+		if err != nil {
+			t.Fatalf("FetchDBStatus: %v", err)
+		}
+		for _, tbl := range dbStatus.Tables {
+			if tbl.MinTimestamp != nil && tbl.MinTimestamp.Year() < 2000 {
+				t.Errorf("table %s returned bogus MinTimestamp: %v", tbl.Name, tbl.MinTimestamp)
+			}
+			if tbl.Rows > 0 && tbl.MinTimestamp == nil {
+				t.Errorf("populated table %s missing MinTimestamp", tbl.Name)
+			}
+		}
+
+		// Verify FetchFunctionTimeline falls back to samples_1hour for data older than RetentionRawDays (3d)
+		// even after raw samples partition has been dropped by housekeeper.
+		fiveDaysAgo := ts.AddDate(0, 0, -5).Truncate(time.Hour).Add(20 * time.Minute)
+		if err := client.InsertStacks(ctx, []db.StackRecord{
+			{Timestamp: fiveDaysAgo, Service: svc, ProfileType: "cpu", HostName: "host-a", NumSamples: 100, CallStackHash: 7100, CallStackName: "hist_root", CallStackParent: 0},
+			{Timestamp: fiveDaysAgo, Service: svc, ProfileType: "cpu", HostName: "host-a", NumSamples: 60, CallStackHash: 7101, CallStackName: "hist_hot_fn", CallStackParent: 7100},
+		}); err != nil {
+			t.Fatalf("InsertStacks historical: %v", err)
+		}
+		if err := client.RunHousekeepingOnce(ctx, ts); err != nil {
+			t.Fatalf("RunHousekeepingOnce for historical raw drop: %v", err)
+		}
+		fnPts, err := client.FetchFunctionTimeline(ctx, request.QueryMetaQuery{
+			TimeRangeQuery: request.TimeRangeQuery{StartTime: fiveDaysAgo.Add(-5 * time.Minute), EndTime: fiveDaysAgo.Add(35 * time.Minute)},
+			Service:        svc,
+			FunctionName:   "hist_hot_fn",
+		}, "")
+		if err != nil {
+			t.Fatalf("FetchFunctionTimeline historical: %v", err)
+		}
+		var totalHistFn int64
+		for _, p := range fnPts {
+			totalHistFn += p.Samples
+		}
+		if totalHistFn != 60 {
+			t.Errorf("expected historical FetchFunctionTimeline to recover 60 samples from samples_1hour, got %d (pts=%+v)", totalHistFn, fnPts)
 		}
 	})
 }

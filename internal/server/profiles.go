@@ -19,7 +19,6 @@ package server
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -158,7 +157,7 @@ func (s *Server) NewProfileV2(c *gin.Context) {
 	profileFileName := getProfileFileName(profileTS)
 	profileData := []byte(profile)
 
-	err = s.Indexer.Queue.Publish(context.Background(), indexer.Task{
+	err = s.Indexer.Queue.Publish(c.Request.Context(), indexer.Task{
 		Path:      profileFileName,
 		Service:   serviceNameHeader,
 		Timestamp: profileTS,

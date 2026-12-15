@@ -53,12 +53,14 @@ func (s *Server) GetFlamegraph(c *gin.Context) {
 	}
 
 	start := c.GetTime("requestStartTime")
+	olapStart := time.Now()
 	graph, err := s.DB.GetTopFrames(c.Request.Context(), params, query)
 	if err != nil {
-		c.String(http.StatusInternalServerError, err.Error())
+		log.WithError(err).Warn("flamegraph query failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	olapTime := float64(time.Since(start)) / float64(time.Second)
+	olapTime := time.Since(olapStart).Seconds()
 	runtimes := flamegraph.CalcRuntimesDistribution(graph)
 
 	profileType := request.NormalizeProfileType(params.ProfileType)
@@ -164,6 +166,11 @@ func (s *Server) QueryMeta(c *gin.Context) {
 		res, qErr := s.DB.FetchFieldValues(ctx, field, params, query)
 		if qErr != nil {
 			log.WithError(qErr).Warn("fetch field values failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": qErr.Error()})
+			return
+		}
+		if res == nil {
+			res = []string{}
 		}
 		resp = &modelresponse.Response[[]string]{Result: res}
 
@@ -171,6 +178,11 @@ func (s *Server) QueryMeta(c *gin.Context) {
 		res, qErr := s.DB.FetchInstanceTypeCount(ctx, params, query)
 		if qErr != nil {
 			log.WithError(qErr).Warn("fetch instance type count failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": qErr.Error()})
+			return
+		}
+		if res == nil {
+			res = []modelresponse.InstanceTypeCount{}
 		}
 		resp = &modelresponse.Response[[]modelresponse.InstanceTypeCount]{Result: res}
 
@@ -178,6 +190,11 @@ func (s *Server) QueryMeta(c *gin.Context) {
 		res, qErr := s.DB.FetchSampleCount(ctx, params, query)
 		if qErr != nil {
 			log.WithError(qErr).Warn("fetch sample count failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": qErr.Error()})
+			return
+		}
+		if res == nil {
+			res = []modelresponse.SamplePoint{}
 		}
 		resp = &modelresponse.Response[[]modelresponse.SamplePoint]{Result: res}
 
@@ -185,6 +202,11 @@ func (s *Server) QueryMeta(c *gin.Context) {
 		res, qErr := s.DB.FetchProfileTypes(ctx, params, query)
 		if qErr != nil {
 			log.WithError(qErr).Warn("fetch profile types failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": qErr.Error()})
+			return
+		}
+		if res == nil {
+			res = []string{}
 		}
 		resp = &modelresponse.Response[[]string]{Result: res}
 
@@ -192,6 +214,11 @@ func (s *Server) QueryMeta(c *gin.Context) {
 		res, qErr := s.DB.FetchFunctionTimeline(ctx, params, query)
 		if qErr != nil {
 			log.WithError(qErr).Warn("fetch function timeline failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": qErr.Error()})
+			return
+		}
+		if res == nil {
+			res = []modelresponse.SampleCountByFunction{}
 		}
 		resp = &modelresponse.Response[[]modelresponse.SampleCountByFunction]{Result: res}
 
@@ -212,6 +239,11 @@ func (s *Server) QueryServices(c *gin.Context) {
 	res, err := s.DB.FetchServices(c.Request.Context(), params)
 	if err != nil {
 		log.WithError(err).Warn("fetch services failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if res == nil {
+		res = []string{}
 	}
 	resp := modelresponse.Response[[]string]{Result: res}
 	resp.SetExecTime(c.GetTime("requestStartTime"))
@@ -227,6 +259,11 @@ func (s *Server) QueryServicesOverview(c *gin.Context) {
 	res, err := s.DB.FetchServicesOverview(c.Request.Context(), params)
 	if err != nil {
 		log.WithError(err).Warn("fetch services overview failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if res == nil {
+		res = []modelresponse.ServiceOverview{}
 	}
 	resp := modelresponse.Response[[]modelresponse.ServiceOverview]{Result: res}
 	resp.SetExecTime(c.GetTime("requestStartTime"))

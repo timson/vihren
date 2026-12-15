@@ -158,3 +158,50 @@ func TestBuildChunks_Multi_ExactlyAlignedHours(t *testing.T) {
 	}
 	assertChunks(t, got, want)
 }
+
+func TestBuildChunksWithRawCutoff_PromotesExpiredRawChunks(t *testing.T) {
+	cutoff := mustTime(t, "2026-01-05T00:00:00Z")
+
+	// Non-hour-aligned range strictly older than raw retention must use Table1H aligned to hours.
+	got, err := BuildChunksWithRawCutoff(
+		mustTime(t, "2026-01-02T14:15:00Z"),
+		mustTime(t, "2026-01-02T16:45:00Z"),
+		ResMulti,
+		cutoff,
+	)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	assertChunks(t, got, []Chunk{
+		{Table: Table1H, Start: mustTime(t, "2026-01-02T14:00:00Z"), End: mustTime(t, "2026-01-02T17:00:00Z")},
+	})
+
+	// Sub-hour range strictly older than raw retention promotes to single hour bucket.
+	gotSub, err := BuildChunksWithRawCutoff(
+		mustTime(t, "2026-01-02T14:15:00Z"),
+		mustTime(t, "2026-01-02T14:45:00Z"),
+		ResMulti,
+		cutoff,
+	)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	assertChunks(t, gotSub, []Chunk{
+		{Table: Table1H, Start: mustTime(t, "2026-01-02T14:00:00Z"), End: mustTime(t, "2026-01-02T15:00:00Z")},
+	})
+
+	// Range straddling raw cutoff promotes left edge to Table1H while keeping right edge in TableRaw.
+	gotStraddle, err := BuildChunksWithRawCutoff(
+		mustTime(t, "2026-01-04T23:15:00Z"),
+		mustTime(t, "2026-01-05T01:30:00Z"),
+		ResMulti,
+		cutoff,
+	)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	assertChunks(t, gotStraddle, []Chunk{
+		{Table: Table1H, Start: mustTime(t, "2026-01-04T23:00:00Z"), End: mustTime(t, "2026-01-05T01:00:00Z")},
+		{Table: TableRaw, Start: mustTime(t, "2026-01-05T01:00:00Z"), End: mustTime(t, "2026-01-05T01:30:00Z")},
+	})
+}
