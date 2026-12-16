@@ -21,6 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -41,6 +44,7 @@ type Server struct {
 	Queue   *indexer.Queue
 	DB      *db.ChDBClient
 	Indexer *indexer.Indexer
+	UIDir   string
 }
 
 func NewServer(queue *indexer.Queue, dbClient *db.ChDBClient, idx *indexer.Indexer) *Server {
@@ -76,12 +80,7 @@ func (s *Server) Router() *gin.Engine {
 		router.Any("/mcp", gin.WrapH(mcpHandler))
 	}
 
-	router.GET("/ui", func(c *gin.Context) {
-		c.Redirect(http.StatusMovedPermanently, "/ui/")
-	})
-	router.Static("/ui", "./ui")
-
-	// Register endpoints
+	// Register API endpoints
 	router.GET("/api/v1/flamegraph", s.GetFlamegraph)
 	router.GET("/api/v1/query", s.QueryMeta)
 	router.GET("/api/v1/sessions_count", s.QuerySessionsCount)
@@ -94,7 +93,79 @@ func (s *Server) Router() *gin.Engine {
 	router.GET("/api/v1/health_check", s.HealthCheck)
 	router.POST("/api/v1/logs", s.Logs)
 
+	// Redirect legacy /ui bookmarks to / while preserving query parameters.
+	redirectLegacyUI := func(c *gin.Context) {
+		target := "/"
+		if c.Request.URL.RawQuery != "" {
+			target += "?" + c.Request.URL.RawQuery
+		}
+		c.Redirect(http.StatusMovedPermanently, target)
+	}
+	router.GET("/ui", redirectLegacyUI)
+	router.GET("/ui/*filepath", redirectLegacyUI)
+
+	// Serve UI static assets and SPA index.html at /.
+	uiDir := s.uiDir()
+	uiFS := http.Dir(uiDir)
+	fileServer := http.FileServer(uiFS)
+	indexPath := filepath.Join(uiDir, "index.html")
+	serveIndex := func(c *gin.Context) {
+		c.File(indexPath)
+	}
+	router.GET("/", serveIndex)
+	router.HEAD("/", serveIndex)
+
+	router.NoRoute(func(c *gin.Context) {
+		reqPath := c.Request.URL.Path
+		if reqPath == "/api" || strings.HasPrefix(reqPath, "/api/") ||
+			reqPath == "/mcp" || strings.HasPrefix(reqPath, "/mcp/") {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
+
+		clean := path.Clean("/" + reqPath)
+		if clean == "/index.html" {
+			c.Redirect(http.StatusMovedPermanently, "/")
+			return
+		}
+
+		if f, err := uiFS.Open(clean); err == nil {
+			stat, statErr := f.Stat()
+			_ = f.Close()
+			if statErr == nil && !stat.IsDir() {
+				fileServer.ServeHTTP(c.Writer, c.Request)
+				return
+			}
+		}
+
+		if strings.HasPrefix(clean, "/assets/") || hasStaticAssetExt(clean) {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		serveIndex(c)
+	})
+
 	return router
+}
+
+func (s *Server) uiDir() string {
+	if s.UIDir != "" {
+		return s.UIDir
+	}
+	return "./ui"
+}
+
+func hasStaticAssetExt(p string) bool {
+	switch strings.ToLower(path.Ext(p)) {
+	case ".js", ".mjs", ".css", ".map", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".json":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) Run(port int) error {

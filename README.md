@@ -38,7 +38,7 @@ Vihren is a lightweight backend for Intel gProfiler designed for simpler deploym
 docker run -p 8080:8080 ghcr.io/timson/vihren
 ```
 
-Open [http://localhost:8080/ui](http://localhost:8080/ui) in your browser.
+Open [http://localhost:8080](http://localhost:8080) in your browser.
 
 Point a [gProfiler](https://github.com/intel/gprofiler) agent at the server:
 

@@ -213,7 +213,15 @@ export async function fetchFilterOptions(
       url.searchParams.set("start_datetime", formatForApi(params.start));
       url.searchParams.set("end_datetime", formatForApi(params.end));
       url.searchParams.set("lookup_for", target.lookupFor);
-      appendFiltersToUrl(url, params.filters);
+
+      // Standard faceted search (OR within a facet, AND across facets):
+      // exclude filters belonging to this same facet so selecting one value
+      // (e.g. a container or host) never hides its sibling options.
+      const selfPrefix = `${target.lookupFor}:`;
+      const otherFacetFilters = params.filters.filter(
+        (f) => !f.startsWith(selfPrefix)
+      );
+      appendFiltersToUrl(url, otherFacetFilters);
 
       const res = await fetch(url.toString(), { signal });
       if (!res.ok) {

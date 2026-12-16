@@ -67,6 +67,7 @@ export function useProfilingData({
   const [loadingGraph, setLoadingGraph] = useState(false);
 
   const [filterOptions, setFilterOptions] = useState<FilterGroup[]>([]);
+  const [allFilterOptions, setAllFilterOptions] = useState<FilterGroup[]>([]);
   const [loadingFilters, setLoadingFilters] = useState(false);
 
   const [sampleCounts, setSampleCounts] = useState<SamplePoint[]>([]);
@@ -88,6 +89,7 @@ export function useProfilingData({
 
   const servicesAbortRef = useRef<AbortController | null>(null);
   const dataAbortRef = useRef<AbortController | null>(null);
+  const allFiltersCacheKeyRef = useRef<string>("");
 
   const loadServices = useCallback(async () => {
     servicesAbortRef.current?.abort();
@@ -118,6 +120,8 @@ export function useProfilingData({
     if (!selectedService) {
       setGraphData(null);
       setFilterOptions([]);
+      setAllFilterOptions([]);
+      allFiltersCacheKeyRef.current = "";
       setSampleCounts([]);
       setMetricsGraph([]);
       setSummaryStats(null);
@@ -179,24 +183,45 @@ export function useProfilingData({
         if (!controller.signal.aborted) setLoadingGraph(false);
       });
 
-    const filtersTask = fetchFilterOptions(baseParams, controller.signal)
-      .then((groups) => {
+    const allFiltersCacheKey = `${selectedService}|${profileType}|${appliedStartTime}|${appliedEndTime}`;
+    const needUnscopedFetch =
+      selectedFilters.length > 0 &&
+      allFiltersCacheKeyRef.current !== allFiltersCacheKey;
+
+    const reconcileWithGroups = (groups: FilterGroup[]) => {
+      onReconcileFilters((prev) => {
+        if (prev.length === 0) return prev;
+        const allowed = new Set(
+          groups.flatMap((group) => group.items.map((item) => item.value))
+        );
+        const next = prev.filter((val) => allowed.has(val));
+        if (
+          next.length === prev.length &&
+          next.every((val, i) => val === prev[i])
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    const filtersTask = Promise.all([
+      fetchFilterOptions(baseParams, controller.signal),
+      needUnscopedFetch
+        ? fetchFilterOptions({ ...baseParams, filters: [] }, controller.signal)
+        : Promise.resolve(null)
+    ])
+      .then(([scopedGroups, unscopedGroups]) => {
         if (controller.signal.aborted) return;
-        setFilterOptions(groups);
-        onReconcileFilters((prev) => {
-          if (prev.length === 0) return prev;
-          const allowed = new Set(
-            groups.flatMap((group) => group.items.map((item) => item.value))
-          );
-          const next = prev.filter((val) => allowed.has(val));
-          if (
-            next.length === prev.length &&
-            next.every((val, i) => val === prev[i])
-          ) {
-            return prev;
-          }
-          return next;
-        });
+        setFilterOptions(scopedGroups);
+        if (selectedFilters.length === 0) {
+          setAllFilterOptions(scopedGroups);
+          allFiltersCacheKeyRef.current = allFiltersCacheKey;
+        } else if (unscopedGroups) {
+          setAllFilterOptions(unscopedGroups);
+          allFiltersCacheKeyRef.current = allFiltersCacheKey;
+          reconcileWithGroups(unscopedGroups);
+        }
       })
       .catch((err) => {
         if (isAbortError(err)) return;
@@ -284,6 +309,8 @@ export function useProfilingData({
     profileType,
     pinnedFunction,
     selectedFilters,
+    appliedStartTime,
+    appliedEndTime,
     stacksNum,
     graphView,
     getEffectiveTimes,
@@ -325,6 +352,7 @@ export function useProfilingData({
   }, [autoRefreshMs, selectedService, loadServiceData]);
 
   const refreshAll = useCallback(() => {
+    allFiltersCacheKeyRef.current = "";
     loadServices();
     loadServiceData();
   }, [loadServices, loadServiceData]);
@@ -336,6 +364,7 @@ export function useProfilingData({
     graphData,
     loadingGraph,
     filterOptions,
+    allFilterOptions,
     loadingFilters,
     sampleCounts,
     loadingSamples,

@@ -241,6 +241,7 @@ function App() {
     graphData,
     loadingGraph,
     filterOptions,
+    allFilterOptions,
     loadingFilters,
     sampleCounts,
     loadingSamples,
@@ -565,6 +566,7 @@ function App() {
               availableProfileTypes={availableProfileTypes}
               onProfileTypeChange={setProfileType}
               filterOptions={filterOptions}
+              allFilterOptions={allFilterOptions}
               selectedFilters={selectedFilters}
               onFiltersChange={setSelectedFilters}
               onServiceChange={(value) => setSelectedService(value)}

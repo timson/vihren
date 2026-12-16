@@ -168,6 +168,9 @@ func NewChDBClientWithSchema(cfg config.ChDBConfig, schemaPath string) (*ChDBCli
 	if err != nil {
 		return nil, fmt.Errorf("failed to open chdb: %w", err)
 	}
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(30 * time.Minute)
 
 	sqlSchema, err := os.ReadFile(schemaPath)
 	if err != nil {
@@ -221,10 +224,17 @@ func ensureSchemaV2(db *sql.DB) error {
 	}
 
 	log.Warn("detected legacy v1 ClickHouse schema without Namespace; recreating flamedb cleanly for Schema v2")
-	if _, err := db.Exec(`DROP DATABASE IF EXISTS flamedb`); err != nil {
+	if _, err := db.Exec(`DROP DATABASE IF EXISTS flamedb SYNC`); err != nil {
 		return fmt.Errorf("drop legacy flamedb: %w", err)
 	}
 	return nil
+}
+
+// rawRetentionCutoff returns the earliest UTC day boundary retained in flamedb.samples,
+// matching the housekeeper's partition drop cutoff.
+func (c *ChDBClient) rawRetentionCutoff(now time.Time) time.Time {
+	rawDays := max(c.config.RetentionRawDays, 1)
+	return now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -rawDays)
 }
 
 func (c *ChDBClient) InsertStacks(ctx context.Context, rows []StackRecord) error {

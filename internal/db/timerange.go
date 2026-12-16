@@ -42,6 +42,14 @@ type Chunk struct {
 }
 
 func BuildChunks(start, end time.Time, res string) ([]Chunk, error) {
+	return BuildChunksWithRawCutoff(start, end, res, time.Time{})
+}
+
+// BuildChunksWithRawCutoff builds query chunks like BuildChunks, but for ResMulti automatically
+// promotes any TableRaw chunk starting before rawCutoff (outside raw table retention) to Table1H
+// aligned to hour boundaries so historical sub-hour zooms read from samples_1hour instead of
+// returning empty results from evicted raw partitions.
+func BuildChunksWithRawCutoff(start, end time.Time, res string, rawCutoff time.Time) ([]Chunk, error) {
 	if !start.Before(end) {
 		return nil, fmt.Errorf("invalid range: start=%s end=%s", start, end)
 	}
@@ -55,10 +63,34 @@ func BuildChunks(start, end time.Time, res string) ([]Chunk, error) {
 		return []Chunk{{Table: Table1D, Start: start, End: end}}, nil
 	case ResMulti:
 		chunks := splitMulti(start, end)
+		if !rawCutoff.IsZero() {
+			chunks = promoteExpiredRawChunks(chunks, rawCutoff)
+		}
 		return mergeChunks(chunks), nil
 	default:
 		return nil, fmt.Errorf("unknown string: %q", res)
 	}
+}
+
+func promoteExpiredRawChunks(chunks []Chunk, rawCutoff time.Time) []Chunk {
+	out := make([]Chunk, 0, len(chunks))
+	for _, c := range chunks {
+		if c.Table == TableRaw && c.Start.Before(rawCutoff) {
+			alignedStart := startOfHour(c.Start)
+			alignedEnd := c.End
+			if !isHourAligned(alignedEnd) {
+				alignedEnd = nextHour(alignedEnd)
+			}
+			out = append(out, Chunk{
+				Table: Table1H,
+				Start: alignedStart,
+				End:   alignedEnd,
+			})
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 func splitMulti(start, end time.Time) []Chunk {
