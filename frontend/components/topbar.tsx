@@ -1,25 +1,20 @@
 import {
-  Badge,
-  Button,
-  Checkbox,
   Menu,
-  Popover,
   Select,
-  TextInput,
   Tooltip
 } from "@mantine/core";
 import {
   Check,
   Clock,
   Cpu,
-  Filter,
   HardDrive,
   Layers,
   Link2,
   RefreshCw,
   Timer
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import FilterPopover from "./FilterPopover";
 import TimePicker from "./timepicker";
 import { getProfileTypeLabel } from "../lib/format";
 import type {
@@ -35,6 +30,7 @@ export type TopBarProps = {
   loadingFilters: boolean;
   serviceOptions: { value: string; label: string }[];
   filterOptions: FilterGroup[];
+  allFilterOptions?: FilterGroup[];
   selectedService: string;
   profileType: ProfileType;
   availableProfileTypes: ProfileType[];
@@ -80,6 +76,7 @@ function TopBar({
   availableProfileTypes,
   onProfileTypeChange,
   filterOptions,
+  allFilterOptions,
   selectedFilters,
   onFiltersChange,
   onServiceChange,
@@ -98,61 +95,7 @@ function TopBar({
   autoRefreshMs,
   onAutoRefreshChange
 }: TopBarProps) {
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [activeEntity, setActiveEntity] = useState("");
-  const [filterSearch, setFilterSearch] = useState("");
-  const [draftFilters, setDraftFilters] = useState<string[]>([]);
   const [copiedLink, setCopiedLink] = useState(false);
-
-  useEffect(() => {
-    setDraftFilters(selectedFilters);
-  }, [filtersOpen, selectedFilters]);
-
-  useEffect(() => {
-    if (!filterOptions.length) {
-      setActiveEntity("");
-      return;
-    }
-    const isActiveValid = filterOptions.some(
-      (group) => group.lookupFor === activeEntity
-    );
-    if (!isActiveValid) {
-      setActiveEntity(filterOptions[0].lookupFor);
-    }
-  }, [filterOptions, activeEntity]);
-
-  const activeGroup = useMemo(
-    () => filterOptions.find((group) => group.lookupFor === activeEntity),
-    [filterOptions, activeEntity]
-  );
-
-  const filteredItems = useMemo(() => {
-    if (!activeGroup) return [];
-    const query = filterSearch.trim().toLowerCase();
-    if (!query) return activeGroup.items;
-    return activeGroup.items.filter((item) =>
-      item.label.toLowerCase().includes(query)
-    );
-  }, [activeGroup, filterSearch]);
-
-  const toggleFilter = (value: string, checked: boolean) => {
-    if (checked) {
-      setDraftFilters((prev) =>
-        prev.includes(value) ? prev : [...prev, value]
-      );
-      return;
-    }
-    setDraftFilters((prev) => prev.filter((item) => item !== value));
-  };
-
-  const hasFilterChanges = useMemo(() => {
-    if (draftFilters.length !== selectedFilters.length) return true;
-    const draftSet = new Set(draftFilters);
-    return selectedFilters.some((value) => !draftSet.has(value));
-  }, [draftFilters, selectedFilters]);
-
-  const countForGroup = (lookupFor: string) =>
-    draftFilters.filter((f) => f.startsWith(`${lookupFor}:`)).length;
 
   const autoRefreshLabel =
     AUTO_REFRESH_OPTIONS.find((o) => o.value === autoRefreshMs)?.label ?? "Off";
@@ -239,130 +182,14 @@ function TopBar({
           })}
         </div>
 
-        <Popover
-          opened={filtersOpen}
-          onChange={setFiltersOpen}
-          position="bottom-start"
-          shadow="lg"
-          width={520}
-          radius="md"
-        >
-          <Popover.Target>
-            <button
-              type="button"
-              className={`icon-btn ${selectedFilters.length > 0 ? "active-accent" : ""}`}
-              onClick={() => setFiltersOpen((prev) => !prev)}
-              disabled={
-                loadingFilters || filterOptions.length === 0 || !selectedService
-              }
-              title="Filter by namespace, workload, container, hostname, or instance type"
-            >
-              <Filter size={14} />
-              <span>Filters</span>
-              {selectedFilters.length > 0 ? (
-                <Badge size="xs" circle variant="filled">
-                  {selectedFilters.length}
-                </Badge>
-              ) : null}
-            </button>
-          </Popover.Target>
-          <Popover.Dropdown>
-            <div className="filter-panel">
-              <div className="filter-entities">
-                {filterOptions.map((group) => {
-                  const cnt = countForGroup(group.lookupFor);
-                  return (
-                    <button
-                      key={group.lookupFor}
-                      type="button"
-                      className={`filter-entity ${
-                        group.lookupFor === activeEntity ? "active" : ""
-                      }`}
-                      onClick={() => {
-                        setActiveEntity(group.lookupFor);
-                        setFilterSearch("");
-                      }}
-                    >
-                      <span>{group.group}</span>
-                      {cnt > 0 ? (
-                        <Badge size="xs" variant="light">
-                          {cnt}
-                        </Badge>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="filter-values">
-                <TextInput
-                  placeholder={`Search ${activeGroup?.group.toLowerCase() ?? "values"}…`}
-                  size="xs"
-                  value={filterSearch}
-                  onChange={(event) => setFilterSearch(event.currentTarget.value)}
-                />
-                <div className="filter-list">
-                  {filteredItems.map((item) => {
-                    const checked = draftFilters.includes(item.value);
-                    return (
-                      <label key={item.value} className="filter-item">
-                        <Checkbox
-                          size="xs"
-                          checked={checked}
-                          onChange={(event) =>
-                            toggleFilter(item.value, event.currentTarget.checked)
-                          }
-                        />
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: 12,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap"
-                          }}
-                          title={item.label}
-                        >
-                          {item.label}
-                        </span>
-                      </label>
-                    );
-                  })}
-                  {filteredItems.length === 0 ? (
-                    <div
-                      style={{
-                        color: "var(--text-muted)",
-                        fontSize: 12,
-                        padding: "12px 4px"
-                      }}
-                    >
-                      No matching values
-                    </div>
-                  ) : null}
-                </div>
-                <div className="filter-actions">
-                  <button
-                    type="button"
-                    className="search-reset"
-                    onClick={() => setDraftFilters([])}
-                    disabled={draftFilters.length === 0}
-                  >
-                    Clear selection
-                  </button>
-                  <Button
-                    size="xs"
-                    onClick={() => {
-                      onFiltersChange(draftFilters);
-                      setFiltersOpen(false);
-                    }}
-                    disabled={!hasFilterChanges}
-                  >
-                    Apply filters
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </Popover.Dropdown>
-        </Popover>
+        <FilterPopover
+          disabled={!selectedService}
+          loading={loadingFilters}
+          filterOptions={filterOptions}
+          allFilterOptions={allFilterOptions}
+          selectedFilters={selectedFilters}
+          onFiltersChange={onFiltersChange}
+        />
       </div>
 
       <div className="topbar-right">
